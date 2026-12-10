@@ -64,7 +64,12 @@ def create_gateway_app(
     if extra_setup is not None:
         extra_setup(app)
 
+    if proc_registry is not None and hasattr(proc_registry, "shutdown"):
+        @app.on_event("shutdown")
+        async def _shutdown_registry() -> None:
+            await proc_registry.shutdown()
+
     if dataplane is not None:
-        app.mount("/v1", dataplane)
+        app.mount("/", dataplane)
 
     return app

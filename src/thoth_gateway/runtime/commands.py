@@ -19,38 +19,40 @@ import subprocess
 from typing import Any, Dict, List, Optional, Set
 
 
-from backend import data_store
-
-
-from backend.engines import params as engine_param_catalog
-
-
-from backend.engines.registry import ENGINE_REGISTRY, GGUF_ENGINE_IDS, get_engine_spec
-
-
-from backend.models.hub import resolve_gguf_model_path
-
-
-from backend.engines.llama_cpp.resolve import (
-    abs_llama_binary_path as _abs_binary_path,
-    get_active_binary_path_for_engine,
-    infer_llama_engine_for_binary,
-)
-
-
-from backend.engines.llama_cpp.server_exec import (
-    llama_help_ld_library_path,
-    resolve_llama_server_invocation_paths,
-)
+try:
+    from backend import data_store
+    from backend.engines import params as engine_param_catalog
+    from backend.engines.registry import ENGINE_REGISTRY, GGUF_ENGINE_IDS, get_engine_spec
+    from backend.models.hub import resolve_gguf_model_path
+    from backend.engines.llama_cpp.resolve import (
+        abs_llama_binary_path as _abs_binary_path,
+        get_active_binary_path_for_engine,
+        infer_llama_engine_for_binary,
+    )
+    from backend.engines.llama_cpp.server_exec import (
+        llama_help_ld_library_path,
+        resolve_llama_server_invocation_paths,
+    )
+    from backend.models.config import effective_model_config_from_raw, merge_model_config_put
+    from backend.proxy.client import MODEL_START_BUDGET_SECONDS
+except ImportError:  # pragma: no cover - standalone thoth-gateway mode without llama-cpp-studio
+    data_store = None  # type: ignore[assignment]
+    engine_param_catalog = None  # type: ignore[assignment]
+    ENGINE_REGISTRY = {}  # type: ignore[assignment]
+    GGUF_ENGINE_IDS = frozenset()  # type: ignore[assignment]
+    get_engine_spec = None  # type: ignore[assignment]
+    resolve_gguf_model_path = None  # type: ignore[assignment]
+    _abs_binary_path = None  # type: ignore[assignment]
+    get_active_binary_path_for_engine = None  # type: ignore[assignment]
+    infer_llama_engine_for_binary = None  # type: ignore[assignment]
+    llama_help_ld_library_path = None  # type: ignore[assignment]
+    resolve_llama_server_invocation_paths = None  # type: ignore[assignment]
+    effective_model_config_from_raw = None  # type: ignore[assignment]
+    merge_model_config_put = None  # type: ignore[assignment]
+    MODEL_START_BUDGET_SECONDS = 2700.0
 
 
 from logging import getLogger as get_logger
-
-
-from backend.models.config import effective_model_config_from_raw, merge_model_config_put
-
-
-from backend.proxy.client import MODEL_START_BUDGET_SECONDS
 
 
 logger = get_logger(__name__)

@@ -1,0 +1,20 @@
+# Example standalone manifest for thoth-gateway
+# Run with: thoth-gateway serve --config thoth.example.yaml
+
+models:
+  - id: qwen2.5-7b-instruct
+    aliases:
+      - qwen2.5-7b
+      - default
+    cmd:
+      - llama-server
+      - -m
+      - /models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+      - --host
+      - ${HOST}
+      - --port
+      - ${PORT}
+      - --ctx-size
+      - "8192"
+    health_path: /health
+    ready_timeout: 120
