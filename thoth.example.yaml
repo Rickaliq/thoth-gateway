@@ -1,6 +1,9 @@
 # Example standalone manifest for thoth-gateway
 # Run with: thoth-gateway serve --config thoth.example.yaml
 
+# Automatically unload idle models after 5 minutes (24/7 homelab mode)
+idle_ttl_seconds: 300
+
 models:
   - id: qwen2.5-7b-instruct
     aliases:

@@ -4,11 +4,15 @@
 
 Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and measurement, `thoth-gateway` consolidates fragmented local inference endpoints (model proxy, process supervisor, and auth) into one clean, MIT-licensed Python package listening on port `18380`.
 
+![thoth-gateway lazy-spawn and idle-TTL demo](assets/demo.gif)
+
 ---
 
 ## Key Features
 
-- **Unified Single-Port Gateway (`:18380`)**: Serves `/health`, `/api/keys*`, `/api/proxy`, and `/v1/*` OpenAI-compatible inference routes from a single FastAPI + ASGI process.
+- **Unified Single-Port Gateway (`:18380`)**: Serves `/health`, `/metrics`, `/api/keys*`, `/api/proxy`, and `/v1/*` OpenAI-compatible inference routes from a single FastAPI + ASGI process.
+- **Lazy-Spawn & Idle-TTL Eviction**: Automatically spawns local engines on first request from `thoth.yaml` and unloads idle models after `idle_ttl_seconds` (or `--idle-ttl`) for unattended 24/7 homelab operation.
+- **Prometheus Metrics (`/metrics`)**: Zero-dependency Prometheus exposition endpoint (`thoth_requests_total`, `thoth_requests_inflight`, `thoth_models_loaded`, `thoth_model_loaded`, `thoth_idle_ttl_seconds`).
 - **Native Streaming ASGI Dataplane**: Zero-copy SSE streaming, request routing, token usage accounting, latency/TTFT observation, and concurrency control via `StudioDataPlane`.
 - **Manifest-Based Process Supervision**: Lifecycle management (`ProcessRegistry`, `LaunchSpec`, `EngineLauncher`, `manifests`) for `llama.cpp` and compatible local inference runtimes.
 - **VRAM & GPU Admission**: Pre-flight memory estimation and GPU reservation tracking (`vram.py`, `vram_estimates.py`).
@@ -25,6 +29,7 @@ Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, etc.)
                         ▼
         http://127.0.0.1:18380  (thoth-gateway)
         ├── GET  /health           Gateway liveness & version
+        ├── GET  /metrics          Prometheus metrics exposition
         ├── GET  /api/proxy        Running model & dataplane status
         ├── *    /api/keys*        API key create / rotate / delete
         └── *    /v1/*             StudioDataPlane (streaming ASGI)
@@ -50,7 +55,13 @@ pip install -e ".[dev]"
 
 ## Quickstart
 
-Start the gateway on the default port (`18380`):
+Start the gateway standalone with a `thoth.yaml` manifest (see [`thoth.example.yaml`](thoth.example.yaml)):
+
+```bash
+thoth-gateway serve --config thoth.example.yaml --port 18380 --idle-ttl 300
+```
+
+Or run without a manifest (for custom `create_gateway_app` / companion integrations):
 
 ```bash
 thoth-gateway serve --port 18380

@@ -16,6 +16,7 @@ async def _serve_async(
     port: int,
     legacy_proxy_port: int | None = None,
     config_path: str | None = None,
+    idle_ttl: float | None = None,
 ) -> None:
     proc_registry = None
     dataplane = None
@@ -26,11 +27,15 @@ async def _serve_async(
             build_catalog_provider,
             build_launch_factory,
             build_model_resolver,
-            load_manifest,
+            load_gateway_config,
         )
 
-        entries = load_manifest(config_path)
-        proc_registry = ProcessRegistry(build_launch_factory(entries))
+        settings, entries = load_gateway_config(config_path)
+        effective_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
+        proc_registry = ProcessRegistry(
+            build_launch_factory(entries),
+            idle_ttl=effective_ttl if effective_ttl and effective_ttl > 0 else None,
+        )
         dataplane = StudioDataPlane(
             registry=proc_registry,
             resolve_model=build_model_resolver(entries),
@@ -65,6 +70,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to thoth.yaml manifest for standalone model supervision.",
     )
     serve_p.add_argument(
+        "--idle-ttl",
+        type=float,
+        default=None,
+        help="Unload idle models after N seconds (overrides thoth.yaml idle_ttl_seconds).",
+    )
+    serve_p.add_argument(
         "--legacy-proxy-port",
         type=int,
         default=None,
@@ -76,12 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         import os
 
         config_path = args.config or os.environ.get("THOTH_CONFIG")
+        env_ttl = os.environ.get("THOTH_IDLE_TTL")
+        idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
         asyncio.run(
             _serve_async(
                 args.host,
                 args.port,
                 args.legacy_proxy_port,
                 config_path=config_path,
+                idle_ttl=idle_ttl,
             )
         )
         return 0

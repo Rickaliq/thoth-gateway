@@ -44,16 +44,19 @@ def _parse_cmd(raw_cmd: Any) -> List[str]:
     raise ValueError(f"Invalid cmd type: {type(raw_cmd).__name__}")
 
 
-def load_manifest(path: str | Path) -> List[ModelEntry]:
-    """Load and validate a thoth.yaml manifest file."""
+def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEntry]]:
+    """Load top-level settings and model entries from a thoth.yaml manifest."""
     manifest_path = Path(path)
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
     raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+    settings: Dict[str, Any] = {}
+    if raw.get("idle_ttl_seconds") is not None:
+        settings["idle_ttl_seconds"] = float(raw["idle_ttl_seconds"])
     models_raw = raw.get("models")
     if not models_raw:
-        return []
+        return settings, []
 
     entries: List[ModelEntry] = []
     if isinstance(models_raw, dict):
@@ -85,6 +88,12 @@ def load_manifest(path: str | Path) -> List[ModelEntry]:
                 shutdown_timeout=float(item.get("shutdown_timeout", 15.0)),
             )
         )
+    return settings, entries
+
+
+def load_manifest(path: str | Path) -> List[ModelEntry]:
+    """Load and validate a thoth.yaml manifest file."""
+    _, entries = load_gateway_config(path)
     return entries
 
 
