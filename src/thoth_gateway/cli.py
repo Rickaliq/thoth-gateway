@@ -17,10 +17,13 @@ async def _serve_async(
     legacy_proxy_port: int | None = None,
     config_path: str | None = None,
     idle_ttl: float | None = None,
+    resolver_url: str | None = None,
 ) -> None:
     proc_registry = None
     dataplane = None
-    if config_path:
+    dynamic_provider = None
+
+    if resolver_url or config_path:
         from thoth_gateway.dataplane.dataplane import StudioDataPlane
         from thoth_gateway.dataplane.registry import ProcessRegistry
         from thoth_gateway.runtime.manifest_loader import (
@@ -30,19 +33,46 @@ async def _serve_async(
             load_gateway_config,
         )
 
-        settings, entries = load_gateway_config(config_path)
-        effective_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
-        proc_registry = ProcessRegistry(
-            build_launch_factory(entries),
-            idle_ttl=effective_ttl if effective_ttl and effective_ttl > 0 else None,
-        )
-        dataplane = StudioDataPlane(
-            registry=proc_registry,
-            resolve_model=build_model_resolver(entries),
-            catalog=build_catalog_provider(entries),
-        )
+        settings: dict = {}
+        entries = []
+        if config_path:
+            settings, entries = load_gateway_config(config_path)
 
-    app = create_gateway_app(registry=proc_registry, dataplane=dataplane)
+        effective_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
+        ttl_val = effective_ttl if effective_ttl and effective_ttl > 0 else None
+
+        if resolver_url:
+            from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider
+
+            dynamic_provider = DynamicControlPlaneProvider(
+                resolver_url=resolver_url,
+                fallback_entries=entries,
+            )
+            proc_registry = ProcessRegistry(
+                dynamic_provider.build_launch_factory(),
+                idle_ttl=ttl_val,
+            )
+            dataplane = StudioDataPlane(
+                registry=proc_registry,
+                resolve_model=dynamic_provider.resolve_model,
+                catalog=dynamic_provider.build_catalog_provider(),
+            )
+        else:
+            proc_registry = ProcessRegistry(
+                build_launch_factory(entries),
+                idle_ttl=ttl_val,
+            )
+            dataplane = StudioDataPlane(
+                registry=proc_registry,
+                resolve_model=build_model_resolver(entries),
+                catalog=build_catalog_provider(entries),
+            )
+
+    app = create_gateway_app(
+        registry=proc_registry,
+        dataplane=dataplane,
+        dynamic_provider=dynamic_provider,
+    )
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
     ]
@@ -67,7 +97,12 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument(
         "--config",
         default=None,
-        help="Path to thoth.yaml manifest for standalone model supervision.",
+        help="Path to thoth.yaml manifest (also used as fallback manifest when --resolver-url is set).",
+    )
+    serve_p.add_argument(
+        "--resolver-url",
+        default=None,
+        help="0-inference control-plane URL (env THOTH_RESOLVER_URL, default http://127.0.0.1:18381).",
     )
     serve_p.add_argument(
         "--idle-ttl",
@@ -87,6 +122,13 @@ def main(argv: list[str] | None = None) -> int:
         import os
 
         config_path = args.config or os.environ.get("THOTH_CONFIG")
+        resolver_url = (
+            args.resolver_url
+            if args.resolver_url is not None
+            else os.environ.get("THOTH_RESOLVER_URL", "http://127.0.0.1:18381")
+        )
+        if resolver_url == "":
+            resolver_url = None
         env_ttl = os.environ.get("THOTH_IDLE_TTL")
         idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
         asyncio.run(
@@ -96,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.legacy_proxy_port,
                 config_path=config_path,
                 idle_ttl=idle_ttl,
+                resolver_url=resolver_url,
             )
         )
         return 0

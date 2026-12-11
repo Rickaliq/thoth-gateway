@@ -10,6 +10,7 @@ from thoth_gateway import __version__
 from thoth_gateway.auth import KeyStore
 from thoth_gateway.dataplane.dataplane import StudioDataPlane
 from thoth_gateway.dataplane.registry import ProcessRegistry
+from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
 
 
 def create_gateway_app(
@@ -17,6 +18,7 @@ def create_gateway_app(
     registry: Optional[ProcessRegistry] = None,
     dataplane: Optional[StudioDataPlane] = None,
     key_store: Optional[KeyStore] = None,
+    dynamic_provider: Any = None,
     extra_setup: Optional[Callable[[FastAPI], None]] = None,
 ) -> FastAPI:
     """Build the unified single-port FastAPI application."""
@@ -29,9 +31,22 @@ def create_gateway_app(
     async def _track_requests(request: Request, call_next: Callable[..., Any]) -> Any:
         metrics_state["requests_total"] += 1
         metrics_state["requests_inflight"] += 1
+        token = LAST_RESOLVED_PROVENANCE.set(None)
         try:
-            return await call_next(request)
+            response = await call_next(request)
+            prov = LAST_RESOLVED_PROVENANCE.get()
+            if prov:
+                if prov.get("resolved_model"):
+                    response.headers["X-Thoth-Resolved-Model"] = prov["resolved_model"]
+                if prov.get("role_id"):
+                    response.headers["X-Thoth-Role"] = prov["role_id"]
+                if prov.get("config_sha256"):
+                    response.headers["X-Thoth-Config-Hash"] = prov["config_sha256"]
+                if prov.get("resolution_source"):
+                    response.headers["X-Thoth-Resolution-Source"] = prov["resolution_source"]
+            return response
         finally:
+            LAST_RESOLVED_PROVENANCE.reset(token)
             metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
 
     @app.get("/health")
@@ -70,6 +85,58 @@ def create_gateway_app(
         if hasattr(proc_registry, "snapshot"):
             running = proc_registry.snapshot()
         return {"online": True, "gateway": "thoth-gateway", "running": running}
+
+    @app.get("/api/runtime/lanes")
+    def runtime_lanes() -> dict[str, Any]:
+        running = proc_registry.snapshot() if hasattr(proc_registry, "snapshot") else []
+        return {
+            "ok": True,
+            "dynamic_resolver_enabled": dynamic_provider is not None,
+            "running": running,
+        }
+
+    @app.post("/api/admin/invalidate-cache")
+    def invalidate_resolver_cache() -> dict[str, Any]:
+        if dynamic_provider is None:
+            return {"ok": True, "roles_cleared": 0, "specs_cleared": 0, "dynamic_resolver_enabled": False}
+        res = dynamic_provider.invalidate_cache()
+        return {**res, "dynamic_resolver_enabled": True}
+
+    @app.post("/api/roles/{role_id}/ensure-loaded")
+    async def ensure_role_loaded(role_id: str, hardware_id: str = "auto") -> JSONResponse:
+        if dynamic_provider is None:
+            return JSONResponse(
+                {"ok": False, "error": "Dynamic role resolver is not configured.", "code": "dynamic_resolver_disabled"},
+                status_code=503,
+            )
+        rec = dynamic_provider.resolve_role_payload(role_id, hardware_id=hardware_id)
+        if rec is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": f"No qualified model promoted for role {role_id!r} (hardware={hardware_id!r}).",
+                    "code": "no_qualified_model_for_role",
+                },
+                status_code=409,
+            )
+        target_model = str(rec.get("studio_model_id") or rec.get("model_id") or "").strip()
+        if proc_registry is not None and target_model:
+            gen = await proc_registry.acquire(target_model)
+            try:
+                pass
+            finally:
+                gen.inflight = max(0, int(gen.inflight) - 1)
+        return JSONResponse(
+            {
+                "ok": True,
+                "role_id": rec.get("canonical_role_id") or role_id,
+                "model_id": target_model,
+                "hardware_id": rec.get("hardware_id") or hardware_id,
+                "config_sha256": rec.get("config_sha256") or "",
+                "resolution_source": rec.get("resolution_source") or "control-plane",
+            },
+            status_code=200,
+        )
 
     @app.get("/metrics")
     def prometheus_metrics() -> PlainTextResponse:
