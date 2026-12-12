@@ -10,6 +10,8 @@ from thoth_gateway import __version__
 from thoth_gateway.auth import KeyStore
 from thoth_gateway.dataplane.dataplane import StudioDataPlane
 from thoth_gateway.dataplane.registry import ProcessRegistry
+from thoth_gateway.hooks import TurnHookPipeline
+from thoth_gateway.interceptor import register_hook_interceptor
 from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
 
 
@@ -19,6 +21,7 @@ def create_gateway_app(
     dataplane: Optional[StudioDataPlane] = None,
     key_store: Optional[KeyStore] = None,
     dynamic_provider: Any = None,
+    hook_pipeline: Optional[TurnHookPipeline] = None,
     extra_setup: Optional[Callable[[FastAPI], None]] = None,
 ) -> FastAPI:
     """Build the unified single-port FastAPI application."""
@@ -179,6 +182,9 @@ def create_gateway_app(
                 lines.append(f'thoth_model_loaded{{model="{mid}",state="{state}"}} 1')
                 lines.append(f'thoth_model_inflight{{model="{mid}"}} {inflight}')
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    if hook_pipeline is not None:
+        register_hook_interceptor(app, hook_pipeline)
 
     if extra_setup is not None:
         extra_setup(app)
