@@ -128,6 +128,12 @@ class VramAdmission:
         self._activity: Optional[Callable[[str, Mapping[str, Any]], None]] = None
         self._mode = "off"
         self._margin = DEFAULT_SAFETY_MARGIN_MIB
+        self._workstation_envelope = "work"
+        self._envelope_margins_mib: Dict[str, Dict[str, int]] = {
+            "idle": {"amd": 1024, "nvidia": 0},
+            "work": {"amd": 2560, "nvidia": 0},
+            "heavy": {"amd": 16384, "nvidia": 0},
+        }
         self._overrides: Dict[str, int] = {}
         self._observed: Dict[str, Dict[str, Any]] = {}
         self._reservations: Dict[str, _Reservation] = {}
@@ -157,10 +163,33 @@ class VramAdmission:
             source.get("vram_safety_margin_mib", DEFAULT_SAFETY_MARGIN_MIB)
         )
         overrides = normalize_overrides(source.get("vram_estimates"))
+        envelope = str(source.get("workstation_envelope") or self._workstation_envelope).strip().lower()
+        if envelope not in self._envelope_margins_mib:
+            envelope = self._workstation_envelope
         with self._lock:
             self._mode = mode
             self._margin = margin
             self._overrides = overrides
+            self._workstation_envelope = envelope
+
+    def set_workstation_envelope(self, envelope: str) -> str:
+        """Set the active workstation envelope ('idle', 'work', or 'heavy')."""
+        normalized = str(envelope or "work").strip().lower()
+        if normalized not in self._envelope_margins_mib:
+            raise ValueError(f"Invalid workstation_envelope {envelope!r}; expected 'idle', 'work', or 'heavy'.")
+        with self._lock:
+            self._workstation_envelope = normalized
+            return self._workstation_envelope
+
+    def effective_margin_mib(self, vendor: Optional[str] = None) -> int:
+        """Return the effective VRAM safety margin in MiB for the active envelope and vendor."""
+        with self._lock:
+            if vendor:
+                vendor_key = str(vendor).strip().lower()
+                env_map = self._envelope_margins_mib.get(self._workstation_envelope, {})
+                if vendor_key in env_map:
+                    return max(self._margin, env_map[vendor_key]) if vendor_key == "amd" else env_map[vendor_key]
+            return self._margin
 
     @property
     def mode(self) -> str:
