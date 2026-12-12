@@ -21,3 +21,24 @@ models:
       - "8192"
     health_path: /health
     ready_timeout: 120
+
+# Optional turn hook pipeline (disabled by default)
+# hooks:
+#   enabled: true
+#   static_instructions:
+#     - "Always respond concisely and cite sources when available."
+#     - ./prompts/system_rules.md
+#   pre_turn_hooks:
+#     - type: http
+#       url: http://127.0.0.1:9001/pre-turn
+#       timeout_ms: 2000
+#       fail_closed: false
+#   on_tool_calls:
+#     - type: subprocess
+#       command: ["python3", "./hooks/validate_tools.py"]
+#       timeout_ms: 3000
+#       fail_closed: true
+#   post_turn_hooks:
+#     - type: http
+#       url: http://127.0.0.1:9001/telemetry
+#       timeout_ms: 1000
