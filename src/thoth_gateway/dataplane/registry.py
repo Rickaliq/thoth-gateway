@@ -232,6 +232,7 @@ class ProcessRegistry:
         self._reaper: Optional[asyncio.Task[None]] = None
         self._background: set[asyncio.Task[None]] = set()
         self._observer: Optional[Callable[[LaunchSpec, str, int], None]] = None
+        self._spec_overrides: dict[str, dict[str, Any]] = {}
         # VRAM admission runs after the LaunchSpec is known and before any
         # process is spawned. It is optional so CPU-only and test registries are
         # unchanged; ``off`` is the manager's default.
@@ -250,6 +251,48 @@ class ProcessRegistry:
         and restart reconciliation recognize natively-launched generations.
         """
         self._observer = observer
+
+    def get_spec_override(self, model_id: str) -> Optional[dict[str, Any]]:
+        return self._spec_overrides.get(model_id)
+
+    def clear_spec_override(self, model_id: str) -> None:
+        self._spec_overrides.pop(model_id, None)
+
+    async def ensure_spec(
+        self,
+        model_id: str,
+        *,
+        launch_spec: dict[str, Any] | None = None,
+        config_sha256: str = "",
+        sampling_defaults: dict[str, Any] | None = None,
+        thinking_defaults: dict[str, Any] | None = None,
+    ) -> tuple[Generation, bool]:
+        """Ensure *model_id* is running with *config_sha256*, reloading on drift.
+
+        Returns ``(generation, reloaded)``.
+        """
+        existing_override = self._spec_overrides.get(model_id) or {}
+        active_gen = self.active(model_id)
+        if (
+            active_gen is not None
+            and config_sha256
+            and existing_override.get("config_sha256") == config_sha256
+        ):
+            active_gen.last_used = time.monotonic()
+            return active_gen, False
+
+        self._spec_overrides[model_id] = {
+            "config_sha256": str(config_sha256 or ""),
+            "launch_spec": dict(launch_spec or {}),
+            "sampling_defaults": dict(sampling_defaults or {}),
+            "thinking_defaults": dict(thinking_defaults or {}),
+        }
+        if active_gen is not None:
+            stop_fn = getattr(self, "stop", None)
+            if callable(stop_fn):
+                await stop_fn(model_id)
+        gen = await self.acquire(model_id)
+        return gen, True
 
     def active(self, model_id: str) -> Optional[Generation]:
         generation = self._active.get(model_id)

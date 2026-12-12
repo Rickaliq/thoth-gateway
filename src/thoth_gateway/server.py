@@ -174,6 +174,57 @@ def create_gateway_app(
             status_code=200,
         )
 
+    @app.post("/api/admin/ensure-spec")
+    async def admin_ensure_spec(request: Request) -> JSONResponse:
+        if proc_registry is None:
+            return JSONResponse(
+                {"ok": False, "error": "ProcessRegistry is not configured.", "code": "registry_disabled"},
+                status_code=503,
+            )
+        body = await request.json()
+        launch_spec = body.get("launch_spec") if isinstance(body.get("launch_spec"), dict) else {}
+        model_id = str(
+            body.get("studio_model_id")
+            or body.get("model_id")
+            or launch_spec.get("model_id")
+            or ""
+        ).strip()
+        if not model_id:
+            return JSONResponse(
+                {"ok": False, "error": "model_id is required.", "code": "missing_model_id"},
+                status_code=400,
+            )
+        config_sha256 = str(body.get("config_sha256") or "").strip()
+        sampling_defaults = body.get("sampling_defaults") or launch_spec.get("sampling_defaults") or {}
+        thinking_defaults = body.get("thinking_defaults") or launch_spec.get("thinking_defaults") or {}
+        gen, reloaded = await proc_registry.ensure_spec(
+            model_id,
+            launch_spec=launch_spec,
+            config_sha256=config_sha256,
+            sampling_defaults=sampling_defaults if isinstance(sampling_defaults, dict) else {},
+            thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
+        )
+        gen.inflight = max(0, int(gen.inflight) - 1)
+        return JSONResponse(
+            {
+                "ok": True,
+                "model_id": model_id,
+                "config_sha256": config_sha256,
+                "reloaded": reloaded,
+            },
+            status_code=200,
+        )
+
+    @app.delete("/api/admin/ensure-spec/{model_id}")
+    async def admin_clear_ensure_spec(model_id: str) -> JSONResponse:
+        if proc_registry is None:
+            return JSONResponse({"ok": True, "model_id": model_id, "cleared": False}, status_code=200)
+        proc_registry.clear_spec_override(model_id)
+        stop_fn = getattr(proc_registry, "stop", None)
+        if callable(stop_fn):
+            await stop_fn(model_id)
+        return JSONResponse({"ok": True, "model_id": model_id, "cleared": True}, status_code=200)
+
     @app.get("/metrics")
     def prometheus_metrics() -> PlainTextResponse:
         running = proc_registry.snapshot() if hasattr(proc_registry, "snapshot") else []
