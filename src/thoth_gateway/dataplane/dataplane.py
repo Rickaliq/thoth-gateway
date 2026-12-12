@@ -673,6 +673,19 @@ class StudioDataPlane:
             else self.resolve_model(requested)
         )
         if resolved is None:
+            spec_override = (
+                self.registry.get_spec_override(requested)
+                if hasattr(self.registry, "get_spec_override")
+                else None
+            )
+            if isinstance(spec_override, dict) or self.registry.active(requested) is not None:
+                ls = (spec_override or {}).get("launch_spec") or {}
+                resolved = ResolvedModel(
+                    model_id=requested,
+                    routing_revision=str((spec_override or {}).get("config_sha256") or "override"),
+                    engine_id=str(ls.get("engine_id") or "llama_cpp"),
+                )
+        if resolved is None:
             trace["error"] = "unknown_model"
             await _json_response(
                 send,

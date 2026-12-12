@@ -665,7 +665,14 @@ class ProcessRegistry:
             current = self.active(model_id)
             if current is not None and not current.draining:
                 return current
-            spec, revision, artifact_dir = await self._launch_factory(model_id)
+            override = self._spec_overrides.get(model_id)
+            override_doc = override.get("launch_spec") if isinstance(override, dict) else None
+            if isinstance(override_doc, dict) and override_doc.get("executable"):
+                spec = LaunchSpec.from_document(override_doc)
+                revision = str((override or {}).get("config_sha256") or "override")
+                artifact_dir = None
+            else:
+                spec, revision, artifact_dir = await self._launch_factory(model_id)
             self._ensure_capacity(model_id)
             admission_token = await self._admit_launch(spec)
             try:
