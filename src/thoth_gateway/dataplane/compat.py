@@ -45,7 +45,7 @@ def openai_model(row: Mapping[str, Any], *, response_id: str = "") -> dict:
         "id": response_id or str(row.get("id") or ""),
         "object": "model",
         "created": 0,
-        "owned_by": str(row.get("engine") or "studio"),
+        "owned_by": str(row.get("engine") or "0-thoth"),
     }
 
 

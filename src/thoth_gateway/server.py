@@ -30,27 +30,42 @@ def create_gateway_app(
     proc_registry = registry
     metrics_state = {"requests_total": 0, "requests_inflight": 0}
 
-    @app.middleware("http")
-    async def _track_requests(request: Request, call_next: Callable[..., Any]) -> Any:
-        metrics_state["requests_total"] += 1
-        metrics_state["requests_inflight"] += 1
-        token = LAST_RESOLVED_PROVENANCE.set(None)
-        try:
-            response = await call_next(request)
-            prov = LAST_RESOLVED_PROVENANCE.get()
-            if prov:
-                if prov.get("resolved_model"):
-                    response.headers["X-Thoth-Resolved-Model"] = prov["resolved_model"]
-                if prov.get("role_id"):
-                    response.headers["X-Thoth-Role"] = prov["role_id"]
-                if prov.get("config_sha256"):
-                    response.headers["X-Thoth-Config-Hash"] = prov["config_sha256"]
-                if prov.get("resolution_source"):
-                    response.headers["X-Thoth-Resolution-Source"] = prov["resolution_source"]
-            return response
-        finally:
-            LAST_RESOLVED_PROVENANCE.reset(token)
-            metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
+    class _TrackRequestsMiddleware:
+        def __init__(self, asgi_app: Any) -> None:
+            self.asgi_app = asgi_app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self.asgi_app(scope, receive, send)
+                return
+
+            metrics_state["requests_total"] += 1
+            metrics_state["requests_inflight"] += 1
+            token = LAST_RESOLVED_PROVENANCE.set(None)
+
+            async def _send_wrapper(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    prov = LAST_RESOLVED_PROVENANCE.get()
+                    if prov:
+                        raw_headers = list(message.get("headers") or [])
+                        if prov.get("resolved_model"):
+                            raw_headers.append((b"x-thoth-resolved-model", prov["resolved_model"].encode("latin-1")))
+                        if prov.get("role_id"):
+                            raw_headers.append((b"x-thoth-role", prov["role_id"].encode("latin-1")))
+                        if prov.get("config_sha256"):
+                            raw_headers.append((b"x-thoth-config-hash", prov["config_sha256"].encode("latin-1")))
+                        if prov.get("resolution_source"):
+                            raw_headers.append((b"x-thoth-resolution-source", prov["resolution_source"].encode("latin-1")))
+                        message["headers"] = raw_headers
+                await send(message)
+
+            try:
+                await self.asgi_app(scope, receive, _send_wrapper)
+            finally:
+                LAST_RESOLVED_PROVENANCE.reset(token)
+                metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
+
+    app.add_middleware(_TrackRequestsMiddleware)
 
     @app.get("/health")
     def health() -> dict[str, Any]:

@@ -31,61 +31,88 @@ def register_hook_interceptor(
     if hook_pipeline is None or not hook_pipeline.enabled:
         return
 
-    @app.middleware("http")
-    async def _turn_hook_middleware(request: Request, call_next: Callable[..., Any]) -> Any:
-        if request.method != "POST" or request.url.path != "/v1/chat/completions":
-            return await call_next(request)
+    class _TurnHookMiddleware:
+        def __init__(self, asgi_app: Any) -> None:
+            self.asgi_app = asgi_app
 
-        raw_body = await request.body()
-        try:
-            payload = json.loads(raw_body) if raw_body else {}
-        except json.JSONDecodeError:
-            return await call_next(request)
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if (
+                scope.get("type") != "http"
+                or scope.get("method") != "POST"
+                or scope.get("path") != "/v1/chat/completions"
+            ):
+                await self.asgi_app(scope, receive, send)
+                return
 
-        modified_payload, early_block = await hook_pipeline.on_request(payload)
-        if early_block is not None:
-            return JSONResponse(early_block, status_code=200)
+            body_chunks: list[bytes] = []
+            while True:
+                message = await receive()
+                if message.get("type") == "http.request":
+                    body_chunks.append(message.get("body", b""))
+                    if not message.get("more_body", False):
+                        break
+                elif message.get("type") == "http.disconnect":
+                    break
+            raw_body = b"".join(body_chunks)
 
-        new_body = json.dumps(modified_payload).encode("utf-8")
+            async def _replay_receive(data: bytes) -> Callable[[], Any]:
+                sent = False
 
-        async def _receive() -> dict[str, Any]:
-            return {"type": "http.request", "body": new_body, "more_body": False}
+                async def _recv() -> dict[str, Any]:
+                    nonlocal sent
+                    if not sent:
+                        sent = True
+                        return {"type": "http.request", "body": data, "more_body": False}
+                    return await receive()
 
-        request._receive = _receive  # type: ignore[attr-defined]
-        request._body = new_body  # type: ignore[attr-defined]
+                return _recv
 
-        response = await call_next(request)
-        content_type = response.headers.get("content-type", "")
-        is_stream = bool(modified_payload.get("stream")) or content_type.startswith(
-            "text/event-stream"
-        )
+            try:
+                payload = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError:
+                await self.asgi_app(scope, await _replay_receive(raw_body), send)
+                return
 
-        if is_stream:
-            headers = {
-                k: v
-                for k, v in response.headers.items()
-                if k.lower() not in ("content-length", "transfer-encoding")
+            modified_payload, early_block = await hook_pipeline.on_request(payload)
+            if early_block is not None:
+                resp = JSONResponse(early_block, status_code=200)
+                await resp(scope, receive, send)
+                return
+
+            new_body = json.dumps(modified_payload).encode("utf-8")
+            is_stream = bool(modified_payload.get("stream"))
+            if is_stream:
+                await self.asgi_app(scope, await _replay_receive(new_body), send)
+                return
+
+            resp_status = 200
+            resp_headers: list[tuple[bytes, bytes]] = []
+            resp_body_chunks: list[bytes] = []
+
+            async def _capture_send(message: dict[str, Any]) -> None:
+                nonlocal resp_status, resp_headers
+                if message.get("type") == "http.response.start":
+                    resp_status = int(message.get("status", 200))
+                    resp_headers = list(message.get("headers") or [])
+                elif message.get("type") == "http.response.body":
+                    resp_body_chunks.append(message.get("body", b""))
+
+            await self.asgi_app(scope, await _replay_receive(new_body), _capture_send)
+            resp_bytes = b"".join(resp_body_chunks)
+            try:
+                resp_data = json.loads(resp_bytes)
+            except json.JSONDecodeError:
+                await send({"type": "http.response.start", "status": resp_status, "headers": resp_headers})
+                await send({"type": "http.response.body", "body": resp_bytes, "more_body": False})
+                return
+
+            updated = await hook_pipeline.on_response(resp_data)
+            headers_dict = {
+                k.decode("latin-1"): v.decode("latin-1")
+                for k, v in resp_headers
+                if k.lower() not in (b"content-length", b"transfer-encoding")
             }
-            return StreamingResponse(
-                hook_pipeline.stream_with_hooks(_iter_sse_lines(response.body_iterator)),
-                status_code=response.status_code,
-                headers=headers,
-                media_type="text/event-stream",
-            )
+            out = JSONResponse(updated, status_code=resp_status, headers=headers_dict)
+            await out(scope, receive, send)
 
-        chunks: list[bytes] = []
-        async for chunk in response.body_iterator:
-            chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
-        resp_bytes = b"".join(chunks)
-        try:
-            resp_data = json.loads(resp_bytes)
-        except json.JSONDecodeError:
-            return response
-
-        updated = await hook_pipeline.on_response(resp_data)
-        headers = {
-            k: v
-            for k, v in response.headers.items()
-            if k.lower() not in ("content-length", "transfer-encoding")
-        }
-        return JSONResponse(updated, status_code=response.status_code, headers=headers)
+    app.add_middleware(_TurnHookMiddleware)

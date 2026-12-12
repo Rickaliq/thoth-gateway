@@ -107,7 +107,6 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
     async def _launch(model_id: str) -> tuple[LaunchSpec, str, Optional[str]]:
         from thoth_gateway.runtime.launch_spec import (
             EnvSpec,
-            LOOPBACK_ADDR_PLACEHOLDER,
             PORT_PLACEHOLDER,
         )
 
@@ -123,7 +122,7 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
             if raw_arg == "${PORT}":
                 argv.append(PORT_PLACEHOLDER)
             elif raw_arg == "${HOST}":
-                argv.append(LOOPBACK_ADDR_PLACEHOLDER)
+                argv.append(host)
             else:
                 argv.append(
                     os.path.expandvars(
