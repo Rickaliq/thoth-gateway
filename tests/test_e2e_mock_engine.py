@@ -194,3 +194,107 @@ async def test_e2e_idle_ttl_eviction(tmp_path: Path) -> None:
     finally:
         if hasattr(registry, "stop_all"):
             await registry.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_model_lifecycle_summary_load_unload_and_filter_bypass(tmp_path: Path) -> None:
+    """Verify /api/models/configured-summary, /api/models/{id}/load|unload, and request_filters bypass."""
+    from thoth_gateway.runtime.manifest_loader import ModelEntry
+
+    mock_script = tmp_path / "mock_engine.py"
+    mock_script.write_text(MOCK_ENGINE_SCRIPT, encoding="utf-8")
+
+    entries = [
+        ModelEntry(
+            id="mock-a",
+            cmd=[sys.executable, str(mock_script), "${PORT}"],
+            aliases=["alias-a"],
+        ),
+        ModelEntry(
+            id="mock-b",
+            cmd=[sys.executable, str(mock_script), "${PORT}"],
+            aliases=["alias-b"],
+        ),
+    ]
+    registry = ProcessRegistry(build_launch_factory(entries))
+    base_resolve = build_model_resolver(entries)
+
+    def _resolve_with_filters(name: str):
+        res = base_resolve(name)
+        if res is not None:
+            res.filters = {"stripParams": "seed"}
+        return res
+
+    dataplane = StudioDataPlane(
+        registry=registry,
+        resolve_model=_resolve_with_filters,
+        catalog=build_catalog_provider(entries),
+    )
+    app = create_gateway_app(registry=registry, dataplane=dataplane)
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            summary_0 = await client.get("/api/models/configured-summary")
+            assert summary_0.status_code == 200
+            body_0 = summary_0.json()
+            assert body_0["ok"] is True
+            assert body_0["runtime_state_known"] is True
+            by_id_0 = {m["id"]: m for m in body_0["models"]}
+            assert by_id_0["mock-a"]["active"] is False
+            assert by_id_0["mock-a"]["routing_aliases"] == ["alias-a"]
+
+            load_a = await client.post("/api/models/alias-a/load", json={"keep_alive": -1})
+            assert load_a.status_code == 200
+            assert load_a.json()["ok"] is True
+            assert load_a.json()["model"] == "mock-a"
+
+            summary_1 = await client.get("/api/models/configured-summary")
+            by_id_1 = {m["id"]: m for m in summary_1.json()["models"]}
+            assert by_id_1["mock-a"]["active"] is True
+            assert by_id_1["mock-b"]["active"] is False
+
+            # Load mock-b with stop_others=true
+            load_b = await client.post(
+                "/api/models/mock-b/load", json={"stop_others": True, "keep_alive": 60}
+            )
+            assert load_b.status_code == 200
+            assert load_b.json()["model"] == "mock-b"
+
+            summary_2 = await client.get("/api/models/configured-summary")
+            by_id_2 = {m["id"]: m for m in summary_2.json()["models"]}
+            assert by_id_2["mock-a"]["active"] is False
+            assert by_id_2["mock-b"]["active"] is True
+
+            # Unload mock-b (and verify idempotent 200 when already stopped)
+            unload_b = await client.post("/api/models/mock-b/unload")
+            assert unload_b.status_code == 200
+            assert unload_b.json() == {"ok": True, "model": "mock-b", "stopped": True}
+
+            unload_b2 = await client.post("/api/models/mock-b/unload")
+            assert unload_b2.status_code == 200
+            assert unload_b2.json() == {"ok": True, "model": "mock-b", "stopped": False}
+
+            # Unknown model returns 404
+            unload_missing = await client.post("/api/models/nonexistent/unload")
+            assert unload_missing.status_code == 404
+
+            # Verify request_filters provenance on chat completions
+            chat_default = await client.post(
+                "/v1/chat/completions",
+                json={"model": "mock-a", "seed": 42, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert chat_default.status_code == 200
+            assert chat_default.headers.get("x-thoth-layers-active") == "request_filters"
+
+            chat_raw = await client.post(
+                "/v1/chat/completions",
+                headers={"X-Thoth-Layer-Preset": "benchmark_raw"},
+                json={"model": "mock-a", "seed": 42, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert chat_raw.status_code == 200
+            assert chat_raw.headers.get("x-thoth-layers-active") == "none"
+            assert chat_raw.headers.get("x-thoth-layer-preset") == "benchmark_raw"
+    finally:
+        if hasattr(registry, "stop_all"):
+            await registry.stop_all()

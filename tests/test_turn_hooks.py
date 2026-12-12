@@ -240,3 +240,153 @@ def test_manifest_loader_preserves_hooks_section(tmp_path) -> None:
     assert settings["hooks"]["enabled"] is True
     cfg = TurnHooksConfig.from_dict(settings["hooks"])
     assert cfg.static_instructions == ["FROM_MANIFEST"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_streaming_hooks_and_layer_controls() -> None:
+    """Verify streaming /v1/chat/completions hooks, /api/admin/layers, and per-request headers."""
+    import asyncio
+    from fastapi.responses import StreamingResponse
+
+    dummy_dataplane = FastAPI()
+
+    @dummy_dataplane.post("/v1/chat/completions")
+    async def _chat(request: Request):
+        body = await request.json()
+        if body.get("stream"):
+            sse_events = [
+                b'data: {"id":"s1","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}\n\n',
+                b'data: {"id":"s1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"exec","arguments":"{}"}}]},"finish_reason":null}]}\n\n',
+                b'data: {"id":"s1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+                b"data: [DONE]\n\n",
+            ]
+
+            async def _gen():
+                for ev in sse_events:
+                    yield ev
+
+            return StreamingResponse(_gen(), media_type="text/event-stream")
+
+        return JSONResponse(
+            {
+                "id": "chatcmpl-dp",
+                "first_role": body["messages"][0]["role"],
+                "first_content": body["messages"][0]["content"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }
+        )
+
+    post_turn_calls: list[dict] = []
+
+    async def _hook_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/tool":
+            return httpx.Response(200, json={"decision": "deny", "reason": "blocked-in-stream"})
+        if req.url.path == "/post":
+            post_turn_calls.append(json.loads(req.content))
+            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/pre":
+            payload = json.loads(req.content)["payload"]
+            if payload["messages"][-1]["content"] == "BLOCK_ME":
+                return httpx.Response(200, json={"block": True, "reason": "policy-block"})
+            return httpx.Response(200, json={"allow": True})
+        return httpx.Response(200, json={})
+
+    hook_client = httpx.AsyncClient(transport=httpx.MockTransport(_hook_handler))
+    pipeline = TurnHookPipeline(
+        TurnHooksConfig(
+            enabled=True,
+            static_instructions=["STATIC_SYS"],
+            pre_turn_hooks=[HookConfig(type="http", url="http://h/pre")],
+            on_tool_calls=[HookConfig(type="http", url="http://h/tool")],
+            post_turn_hooks=[HookConfig(type="http", url="http://h/post")],
+        ),
+        http_client=hook_client,
+    )
+    app = create_gateway_app(dataplane=dummy_dataplane, hook_pipeline=pipeline)
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Inspect admin layers
+            r_layers = await client.get("/api/admin/layers")
+            assert r_layers.status_code == 200
+            assert r_layers.json()["preset"] == "default"
+            assert set(r_layers.json()["active_layers"]) == {
+                "static_instructions",
+                "pre_turn_hooks",
+                "on_tool_calls",
+                "post_turn_hooks",
+                "request_filters",
+            }
+
+            # 2. Streaming request invokes on_tool_calls & post_turn_hooks
+            r_stream = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "run"}]},
+            )
+            assert r_stream.status_code == 200
+            assert "[Tool call denied: blocked-in-stream]" in r_stream.text
+            assert "static_instructions" in r_stream.headers["x-thoth-layers-active"]
+            await asyncio.sleep(0.05)
+            assert len(post_turn_calls) == 1
+
+            # 3. Per-request X-Thoth-Bypass-Hooks disables hooks without mutating global state
+            r_bypass = await client.post(
+                "/v1/chat/completions",
+                headers={"X-Thoth-Bypass-Hooks": "true"},
+                json={"model": "m", "messages": [{"role": "user", "content": "hello"}]},
+            )
+            assert r_bypass.status_code == 200
+            assert r_bypass.json()["first_role"] == "user"
+            assert r_bypass.json()["first_content"] == "hello"
+            assert r_bypass.headers["x-thoth-layers-active"] == "request_filters"
+
+            # Global state untouched
+            r_default = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hello"}]},
+            )
+            assert r_default.json()["first_role"] == "system"
+            assert r_default.json()["first_content"] == "STATIC_SYS"
+
+            # 4. Runtime toggle via PUT /api/admin/layers
+            r_put = await client.put("/api/admin/layers", json={"preset": "benchmark_raw"})
+            assert r_put.status_code == 200
+            assert r_put.json()["active_layers"] == []
+
+            r_raw = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "BLOCK_ME"}]},
+            )
+            assert r_raw.status_code == 200
+            assert r_raw.json()["first_content"] == "BLOCK_ME"
+            assert r_raw.headers["x-thoth-layers-active"] == "none"
+
+            # Restore default & verify blocked requests are still counted in /metrics
+            await client.put("/api/admin/layers", json={"preset": "default"})
+            r_metrics_before = await client.get("/metrics")
+            before_total = int(
+                next(
+                    line.split()[-1]
+                    for line in r_metrics_before.text.splitlines()
+                    if line.startswith("thoth_requests_total ")
+                )
+            )
+            r_block = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "BLOCK_ME"}]},
+            )
+            assert r_block.status_code == 200
+            assert "policy-block" in r_block.json()["choices"][0]["message"]["content"]
+            r_metrics_after = await client.get("/metrics")
+            after_total = int(
+                next(
+                    line.split()[-1]
+                    for line in r_metrics_after.text.splitlines()
+                    if line.startswith("thoth_requests_total ")
+                )
+            )
+            assert after_total == before_total + 2
+            assert "thoth_requests_inflight 1" in r_metrics_after.text
+    finally:
+        await hook_client.aclose()

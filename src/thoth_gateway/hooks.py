@@ -6,11 +6,14 @@ import copy
 import json
 import shlex
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional, Union
 
 import httpx
 import yaml
 from pydantic import BaseModel, Field, model_validator
+
+if TYPE_CHECKING:
+    from thoth_gateway.layers import LayerSettings
 
 
 class HookConfig(BaseModel):
@@ -191,28 +194,44 @@ class TurnHookPipeline:
         out["messages"] = messages
         return out
 
-    async def on_request(self, payload: dict[str, Any]) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    async def on_request(
+        self,
+        payload: dict[str, Any],
+        effective_settings: Optional[LayerSettings] = None,
+    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
         """Run static prefix injection and pre-turn hooks.
 
         Returns (modified_payload, early_block_response_or_None).
         """
-        if not self.enabled:
-            return payload, None
+        if effective_settings is not None:
+            if not effective_settings.hooks_enabled:
+                return payload, None
+            run_static = effective_settings.static_instructions
+            run_pre = effective_settings.pre_turn_hooks
+        else:
+            if not self.enabled:
+                return payload, None
+            run_static = True
+            run_pre = True
 
         suffixes: list[str] = []
-        current_payload = self._inject_prefix_and_suffix(payload, self._static_prefix, [])
+        prefix = self._static_prefix if run_static else ""
+        current_payload = self._inject_prefix_and_suffix(payload, prefix, [])
 
-        for hook in self.config.pre_turn_hooks:
-            try:
-                res = await self._invoke_hook(hook, {"payload": current_payload})
-            except Exception as exc:
-                if hook.fail_closed:
-                    return current_payload, _block_response(f"pre-turn hook error: {exc}")
-                continue
-            if res.get("block"):
-                return current_payload, _block_response(str(res.get("reason") or "blocked by pre-turn hook"))
-            if res.get("inject_suffix"):
-                suffixes.append(str(res["inject_suffix"]))
+        if run_pre:
+            for hook in self.config.pre_turn_hooks:
+                try:
+                    res = await self._invoke_hook(hook, {"payload": current_payload})
+                except Exception as exc:
+                    if hook.fail_closed:
+                        return current_payload, _block_response(f"pre-turn hook error: {exc}")
+                    continue
+                if res.get("block"):
+                    return current_payload, _block_response(
+                        str(res.get("reason") or "blocked by pre-turn hook")
+                    )
+                if res.get("inject_suffix"):
+                    suffixes.append(str(res["inject_suffix"]))
 
         if suffixes:
             current_payload = self._inject_prefix_and_suffix(current_payload, "", suffixes)
@@ -251,14 +270,26 @@ class TurnHookPipeline:
         except Exception:
             pass
 
-    async def on_response(self, response_data: dict[str, Any]) -> dict[str, Any]:
+    async def on_response(
+        self,
+        response_data: dict[str, Any],
+        effective_settings: Optional[LayerSettings] = None,
+    ) -> dict[str, Any]:
         """Inspect non-streaming LLM response, apply on_tool_calls hooks, and fire post_turn_hooks."""
-        if not self.enabled:
-            return response_data
+        if effective_settings is not None:
+            if not effective_settings.hooks_enabled:
+                return response_data
+            run_tool_calls = effective_settings.on_tool_calls
+            run_post_turn = effective_settings.post_turn_hooks
+        else:
+            if not self.enabled:
+                return response_data
+            run_tool_calls = True
+            run_post_turn = True
 
         out = copy.deepcopy(response_data)
         choices = out.get("choices") or []
-        if choices and isinstance(choices[0], dict):
+        if run_tool_calls and choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             tool_calls = msg.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls and self.config.on_tool_calls:
@@ -274,12 +305,28 @@ class TurnHookPipeline:
                 else:
                     msg["tool_calls"] = updated_calls
 
-        self._fire_post_turn({"response": out})
+        if run_post_turn:
+            self._fire_post_turn({"response": out})
         return out
 
-    async def stream_with_hooks(self, sse_lines: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    async def stream_with_hooks(
+        self,
+        sse_lines: AsyncIterator[bytes],
+        effective_settings: Optional[LayerSettings] = None,
+    ) -> AsyncIterator[bytes]:
         """Stream delta.content immediately; buffer delta.tool_calls until finish_reason."""
-        if not self.enabled:
+        if effective_settings is not None:
+            active = effective_settings.hooks_enabled and (
+                effective_settings.on_tool_calls or effective_settings.post_turn_hooks
+            )
+            run_tool_calls = effective_settings.on_tool_calls
+            run_post_turn = effective_settings.post_turn_hooks
+        else:
+            active = self.enabled
+            run_tool_calls = True
+            run_post_turn = True
+
+        if not active:
             async for line in sse_lines:
                 yield line
             return
@@ -294,7 +341,8 @@ class TurnHookPipeline:
                 continue
             data_str = line[6:].strip()
             if data_str == "[DONE]":
-                self._fire_post_turn({"stream_completed": True})
+                if run_post_turn:
+                    self._fire_post_turn({"stream_completed": True})
                 yield raw_line
                 continue
             try:
@@ -313,7 +361,7 @@ class TurnHookPipeline:
             delta = choice.get("delta") or {}
             finish_reason = choice.get("finish_reason")
 
-            if delta.get("tool_calls"):
+            if run_tool_calls and self.config.on_tool_calls and delta.get("tool_calls"):
                 for tc in delta["tool_calls"]:
                     idx = int(tc.get("index", 0))
                     entry = buffered_tool_calls.setdefault(

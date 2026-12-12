@@ -126,6 +126,7 @@ class StudioDataPlane:
         history_max_rows: int = 100000,
         default_output_tokens: int = 4096,
         capture_request_payloads: bool = False,
+        layer_controller: Optional[Any] = None,
     ) -> None:
         self.accounting = accounting
         self.identity_resolver = identity_resolver
@@ -142,6 +143,7 @@ class StudioDataPlane:
         self.history_max_rows = history_max_rows
         self.default_output_tokens = default_output_tokens
         self.capture_request_payloads = bool(capture_request_payloads)
+        self.layer_controller = layer_controller
         self.registry = registry
         self.resolve_model = resolve_model
         self.authorize = authorize
@@ -716,7 +718,14 @@ class StudioDataPlane:
             return
         if not upstream_passthrough:
             upstream_path = _strip_version_prefix(upstream_path)
-            body = _prepare_body(body, resolved, requested)
+            apply_filters = True
+            if self.layer_controller is not None:
+                try:
+                    eff, _ = self.layer_controller.resolve_for_headers(request_headers)
+                    apply_filters = eff.request_filters
+                except ValueError:
+                    apply_filters = True
+            body = _prepare_body(body, resolved, requested, apply_filters=apply_filters)
         needs_count = False
         if (
             self.accounting
@@ -1179,6 +1188,7 @@ class StudioDataPlane:
             path == "/api/models/unload"
             or path == "/unload"
             or path.startswith("/api/models/unload/")
+            or (path.startswith("/api/models/") and path.endswith("/unload"))
             or path == "/api/events"
             or path == "/api/events/logs"
             or (path.startswith("/api/models/") and path.endswith("/logs"))
@@ -1213,6 +1223,70 @@ class StudioDataPlane:
 
         if path == "/api/models":
             await _json_response(send, 200, visible_running(), origin=origin)
+            return True
+        if path == "/api/models/configured-summary" and method == "GET":
+            identity = scope.get("studio.identity") or {}
+            allowed = set(identity.get("models") or [])
+            running_by_model = {
+                str(row.get("model") or ""): row
+                for row in self.registry.snapshot()
+                if row.get("model")
+            }
+            models_summary: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for row in self._permitted_catalog(identity):
+                mid = str(row.get("id") or "")
+                if not mid or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                live = running_by_model.get(mid)
+                state = str(live.get("state") or "") if live else "stopped"
+                active = bool(live and state not in ("failed", "stopped"))
+                ready = bool(live and live.get("ready"))
+                aliases = list(row.get("routing_aliases") or row.get("aliases") or [])
+                models_summary.append(
+                    {
+                        "id": mid,
+                        "object": row.get("object", "model"),
+                        "owned_by": row.get("owned_by", "thoth-gateway"),
+                        "routing_aliases": aliases,
+                        "active": active,
+                        "ready": ready,
+                        "state": state,
+                        "pid": live.get("pid") if live else None,
+                        "port": live.get("port") if live else None,
+                        "failure_reason": live.get("failure_reason") if live else None,
+                        "exit_code": live.get("exit_code") if live else None,
+                    }
+                )
+            for mid, live in running_by_model.items():
+                if mid in seen_ids:
+                    continue
+                if allowed and mid not in allowed:
+                    continue
+                state = str(live.get("state") or "")
+                active = state not in ("failed", "stopped")
+                models_summary.append(
+                    {
+                        "id": mid,
+                        "object": "model",
+                        "owned_by": "thoth-gateway",
+                        "routing_aliases": [],
+                        "active": active,
+                        "ready": bool(live.get("ready")),
+                        "state": state,
+                        "pid": live.get("pid"),
+                        "port": live.get("port"),
+                        "failure_reason": live.get("failure_reason"),
+                        "exit_code": live.get("exit_code"),
+                    }
+                )
+            await _json_response(
+                send,
+                200,
+                {"ok": True, "runtime_state_known": True, "models": models_summary},
+                origin=origin,
+            )
             return True
         if path == "/running":
             # Studio proxy shape: internal callers and runtime observation parse
@@ -1314,48 +1388,14 @@ class StudioDataPlane:
             if method != "POST":
                 return False
             model = unquote(path[len("/api/models/load/") :]).strip("/")
-            resolved = self.resolve_model(model)
-            if resolved is None:
-                await _json_response(
-                    send, 404, {"error": f"model '{model}' not found"}, origin=origin
-                )
-                return True
-            try:
-                payload = _json_body(await _read_body(receive, 65_536))
-            except BodyTooLarge as exc:
-                await _json_response(send, 413, {"error": str(exc)}, origin=origin)
-                return True
-            keep_alive = payload.get("keep_alive")
-            ttl_override: int | None = None
-            if keep_alive is not None:
-                if str(keep_alive).strip().lower() in ("-1", "never", "forever", "inf"):
-                    ttl_override = 0
-                else:
-                    try:
-                        ttl_override = max(0, int(keep_alive))
-                    except (TypeError, ValueError):
-                        ttl_override = None
-            try:
-                generation = await self.registry.acquire(resolved.model_id)
-            except Exception as exc:
-                await _json_response(
-                    send, 502, {"error": f"failed to load model '{resolved.model_id}': {exc}"}, origin=origin
-                )
-                return True
-            try:
-                if ttl_override is not None and hasattr(generation, "ttl_seconds"):
-                    generation.ttl_seconds = ttl_override
-                pid = getattr(getattr(generation, "process", None), "pid", None)
-                ttl = getattr(generation, "ttl_seconds", None)
-            finally:
-                self.registry.release(generation)
-            await _json_response(
-                send,
-                200,
-                {"model": resolved.model_id, "loaded": True, "ttl_seconds": ttl, "pid": pid},
-                origin=origin,
-            )
-            return True
+            return await self._handle_model_load(send, receive, model, origin)
+        if path.startswith("/api/models/") and path.endswith("/load"):
+            if method != "POST":
+                return False
+            model = unquote(path[len("/api/models/") : -len("/load")]).strip("/")
+            if not model:
+                return False
+            return await self._handle_model_load(send, receive, model, origin)
         if path == "/api/models/unload" or path == "/unload":
             stopped = 0
             for item in list(self.registry.snapshot()):
@@ -1371,7 +1411,95 @@ class StudioDataPlane:
             else:
                 await _json_response(send, 200, {"model": target, "stopped": True}, origin=origin)
             return True
+        if path.startswith("/api/models/") and path.endswith("/unload"):
+            if method != "POST":
+                return False
+            model = unquote(path[len("/api/models/") : -len("/unload")]).strip("/")
+            if not model:
+                return False
+            resolved = self.resolve_model(model)
+            target = resolved.model_id if resolved else model
+            stopped = bool(await self.registry.stop(target))
+            if not stopped and resolved is None:
+                await _json_response(
+                    send,
+                    404,
+                    {"ok": False, "error": f"model '{model}' not found"},
+                    origin=origin,
+                )
+            else:
+                await _json_response(
+                    send,
+                    200,
+                    {"ok": True, "model": target, "stopped": stopped},
+                    origin=origin,
+                )
+            return True
         return False
+
+    async def _handle_model_load(
+        self,
+        send: Callable,
+        receive: Callable,
+        model: str,
+        origin: str,
+    ) -> bool:
+        resolved = self.resolve_model(model)
+        if resolved is None:
+            await _json_response(
+                send, 404, {"ok": False, "error": f"model '{model}' not found"}, origin=origin
+            )
+            return True
+        try:
+            payload = _json_body(await _read_body(receive, 65_536))
+        except BodyTooLarge as exc:
+            await _json_response(send, 413, {"error": str(exc)}, origin=origin)
+            return True
+        keep_alive = payload.get("keep_alive")
+        ttl_override: int | None = None
+        if keep_alive is not None:
+            if str(keep_alive).strip().lower() in ("-1", "never", "forever", "inf"):
+                ttl_override = 0
+            else:
+                try:
+                    ttl_override = max(0, int(keep_alive))
+                except (TypeError, ValueError):
+                    ttl_override = None
+        if payload.get("stop_others"):
+            for item in list(self.registry.snapshot()):
+                other = str(item.get("model") or "")
+                if other and other != resolved.model_id:
+                    await self.registry.stop(other)
+        try:
+            generation = await self.registry.acquire(resolved.model_id)
+        except Exception as exc:
+            await _json_response(
+                send,
+                502,
+                {"ok": False, "error": f"failed to load model '{resolved.model_id}': {exc}"},
+                origin=origin,
+            )
+            return True
+        try:
+            if ttl_override is not None and hasattr(generation, "ttl_seconds"):
+                generation.ttl_seconds = ttl_override
+            pid = getattr(getattr(generation, "process", None), "pid", None)
+            ttl = getattr(generation, "ttl_seconds", None)
+        finally:
+            self.registry.release(generation)
+        await _json_response(
+            send,
+            200,
+            {
+                "ok": True,
+                "model": resolved.model_id,
+                "loaded": True,
+                "ttl_seconds": ttl,
+                "pid": pid,
+            },
+            origin=origin,
+        )
+        return True
 
     async def _compat_route(
         self,
@@ -1912,14 +2040,20 @@ def _requested_stream(body: bytes) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _prepare_body(body: bytes, resolved: ResolvedModel, requested: str) -> bytes:
+def _prepare_body(
+    body: bytes,
+    resolved: ResolvedModel,
+    requested: str,
+    *,
+    apply_filters: bool = True,
+) -> bytes:
     """Apply Studio proxy filter semantics and useModelName to a JSON body."""
     if not body:
         return body
     payload = _json_body(body)
     if not payload:
         return body
-    if resolved.filters:
+    if apply_filters and resolved.filters:
         payload = apply_request_filters(
             payload, resolved.filters, resolved.request_name or requested
         )

@@ -79,11 +79,18 @@ async def _serve_async(
 
         hook_pipeline = TurnHookPipeline(TurnHooksConfig.from_dict(settings["hooks"]))
 
+    from thoth_gateway.server import _default_layer_controller
+
+    layer_controller = _default_layer_controller(hook_pipeline)
+    if dataplane is not None:
+        dataplane.layer_controller = layer_controller
+
     app = create_gateway_app(
         registry=proc_registry,
         dataplane=dataplane,
         dynamic_provider=dynamic_provider,
         hook_pipeline=hook_pipeline,
+        layer_controller=layer_controller,
     )
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),

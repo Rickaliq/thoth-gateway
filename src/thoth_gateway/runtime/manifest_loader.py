@@ -176,7 +176,12 @@ def build_model_resolver(entries: List[ModelEntry]) -> Callable[[str], Optional[
 def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[str, Any]]]:
     """Build a synchronous CatalogProvider for /v1/models."""
     models = [
-        {"id": e.id, "object": "model", "owned_by": "thoth-gateway"}
+        {
+            "id": e.id,
+            "object": "model",
+            "owned_by": "thoth-gateway",
+            "routing_aliases": list(e.aliases),
+        }
         for e in entries
     ]
 

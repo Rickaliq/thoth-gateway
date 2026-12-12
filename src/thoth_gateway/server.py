@@ -12,7 +12,22 @@ from thoth_gateway.dataplane.dataplane import StudioDataPlane
 from thoth_gateway.dataplane.registry import ProcessRegistry
 from thoth_gateway.hooks import TurnHookPipeline
 from thoth_gateway.interceptor import register_hook_interceptor
+from thoth_gateway.layers import LAYER_NAMES, LayerController, LayerSettings
 from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
+
+
+def _default_layer_controller(hook_pipeline: Optional[TurnHookPipeline]) -> LayerController:
+    hooks_enabled = bool(hook_pipeline is not None and hook_pipeline.enabled)
+    cfg = hook_pipeline.config if hook_pipeline is not None else None
+    defaults = LayerSettings(
+        hooks_enabled=hooks_enabled,
+        static_instructions=bool(hooks_enabled and cfg and cfg.static_instructions),
+        pre_turn_hooks=bool(hooks_enabled and cfg and cfg.pre_turn_hooks),
+        on_tool_calls=bool(hooks_enabled and cfg and cfg.on_tool_calls),
+        post_turn_hooks=bool(hooks_enabled and cfg and cfg.post_turn_hooks),
+        request_filters=True,
+    )
+    return LayerController(default_settings=defaults)
 
 
 def create_gateway_app(
@@ -22,12 +37,17 @@ def create_gateway_app(
     key_store: Optional[KeyStore] = None,
     dynamic_provider: Any = None,
     hook_pipeline: Optional[TurnHookPipeline] = None,
+    layer_controller: Optional[LayerController] = None,
     extra_setup: Optional[Callable[[FastAPI], None]] = None,
 ) -> FastAPI:
     """Build the unified single-port FastAPI application."""
     app = FastAPI(title="thoth-gateway", version=__version__)
     keys = key_store or KeyStore()
     proc_registry = registry
+    controller = layer_controller or _default_layer_controller(hook_pipeline)
+    app.state.layer_controller = controller
+    if dataplane is not None and getattr(dataplane, "layer_controller", None) is None:
+        dataplane.layer_controller = controller
     metrics_state = {"requests_total": 0, "requests_inflight": 0}
 
     class _TrackRequestsMiddleware:
@@ -64,8 +84,6 @@ def create_gateway_app(
             finally:
                 LAST_RESOLVED_PROVENANCE.reset(token)
                 metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
-
-    app.add_middleware(_TrackRequestsMiddleware)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -198,11 +216,52 @@ def create_gateway_app(
                 lines.append(f'thoth_model_inflight{{model="{mid}"}} {inflight}')
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
-    if hook_pipeline is not None:
-        register_hook_interceptor(app, hook_pipeline)
+    def _layers_payload() -> dict[str, Any]:
+        state = controller.get_state()
+        cfg = hook_pipeline.config if hook_pipeline is not None else None
+        state["configured_hooks"] = {
+            "enabled": bool(hook_pipeline is not None and hook_pipeline.enabled),
+            "static_instructions": len(cfg.static_instructions) if cfg else 0,
+            "pre_turn_hooks": len(cfg.pre_turn_hooks) if cfg else 0,
+            "on_tool_calls": len(cfg.on_tool_calls) if cfg else 0,
+            "post_turn_hooks": len(cfg.post_turn_hooks) if cfg else 0,
+        }
+        return state
+
+    @app.get("/api/admin/layers")
+    def get_admin_layers() -> dict[str, Any]:
+        return _layers_payload()
+
+    @app.put("/api/admin/layers")
+    @app.post("/api/admin/layers")
+    async def update_admin_layers(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        preset = body.get("preset")
+        overrides = {k: body[k] for k in LAYER_NAMES if k in body}
+        unknown = [k for k in body if k != "preset" and k not in LAYER_NAMES]
+        if unknown:
+            return JSONResponse(
+                {"error": f"Unknown layer fields: {', '.join(unknown)}"},
+                status_code=400,
+            )
+        try:
+            controller.update(preset=preset, overrides=overrides)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(_layers_payload(), status_code=200)
+
+    register_hook_interceptor(app, hook_pipeline, layer_controller=controller)
 
     if extra_setup is not None:
         extra_setup(app)
+
+    # Register request tracking last so it is outermost around _TurnHookMiddleware.
+    app.add_middleware(_TrackRequestsMiddleware)
 
     if proc_registry is not None and (hasattr(proc_registry, "shutdown") or hasattr(proc_registry, "stop_all")):
         @app.on_event("shutdown")

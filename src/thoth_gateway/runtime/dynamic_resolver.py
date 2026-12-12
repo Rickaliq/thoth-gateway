@@ -287,7 +287,14 @@ class DynamicControlPlaneProvider:
             for e in self.fallback_entries:
                 if e.id not in seen:
                     seen.add(e.id)
-                    items.append({"id": e.id, "object": "model", "owned_by": "thoth-fallback"})
+                    items.append(
+                        {
+                            "id": e.id,
+                            "object": "model",
+                            "owned_by": "thoth-fallback",
+                            "routing_aliases": list(e.aliases),
+                        }
+                    )
             return items
 
         return _catalog
