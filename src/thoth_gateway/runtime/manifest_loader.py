@@ -34,6 +34,7 @@ class ModelEntry:
     health_path: str = "/health"
     ready_timeout: float = 300.0
     shutdown_timeout: float = 15.0
+    placement_id: str = ""
 
 
 def _parse_cmd(raw_cmd: Any) -> List[str]:
@@ -54,6 +55,8 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
     settings: Dict[str, Any] = {}
     if raw.get("idle_ttl_seconds") is not None:
         settings["idle_ttl_seconds"] = float(raw["idle_ttl_seconds"])
+    if isinstance(raw.get("hooks"), dict):
+        settings["hooks"] = raw["hooks"]
     models_raw = raw.get("models")
     if not models_raw:
         return settings, []

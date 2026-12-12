@@ -36,9 +36,12 @@ class TurnHooksConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _accept_aliases(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "post_llm_tool_hooks" in data and "on_tool_calls" not in data:
+        if isinstance(data, dict):
             data = dict(data)
-            data["on_tool_calls"] = data.pop("post_llm_tool_hooks")
+            if "post_llm_tool_hooks" in data and "on_tool_calls" not in data:
+                data["on_tool_calls"] = data.pop("post_llm_tool_hooks")
+            if isinstance(data.get("static_instructions"), str):
+                data["static_instructions"] = [data["static_instructions"]]
         return data
 
     @classmethod

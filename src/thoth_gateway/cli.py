@@ -18,10 +18,12 @@ async def _serve_async(
     config_path: str | None = None,
     idle_ttl: float | None = None,
     resolver_url: str | None = None,
+    hooks_config_path: str | None = None,
 ) -> None:
     proc_registry = None
     dataplane = None
     dynamic_provider = None
+    settings: dict = {}
 
     if resolver_url or config_path:
         from thoth_gateway.dataplane.dataplane import StudioDataPlane
@@ -33,7 +35,6 @@ async def _serve_async(
             load_gateway_config,
         )
 
-        settings: dict = {}
         entries = []
         if config_path:
             settings, entries = load_gateway_config(config_path)
@@ -68,10 +69,21 @@ async def _serve_async(
                 catalog=build_catalog_provider(entries),
             )
 
+    hook_pipeline = None
+    if hooks_config_path:
+        from thoth_gateway.hooks import TurnHookPipeline, TurnHooksConfig
+
+        hook_pipeline = TurnHookPipeline(TurnHooksConfig.from_yaml(hooks_config_path))
+    elif isinstance(settings.get("hooks"), dict):
+        from thoth_gateway.hooks import TurnHookPipeline, TurnHooksConfig
+
+        hook_pipeline = TurnHookPipeline(TurnHooksConfig.from_dict(settings["hooks"]))
+
     app = create_gateway_app(
         registry=proc_registry,
         dataplane=dataplane,
         dynamic_provider=dynamic_provider,
+        hook_pipeline=hook_pipeline,
     )
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
@@ -116,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional transition port (e.g. 2000) serving the same ASGI app.",
     )
+    serve_p.add_argument(
+        "--hooks-config",
+        default=None,
+        help="Optional path to a hooks YAML file (env THOTH_HOOKS_CONFIG; overrides hooks: in thoth.yaml).",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "serve":
@@ -131,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             resolver_url = None
         env_ttl = os.environ.get("THOTH_IDLE_TTL")
         idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
+        hooks_config_path = args.hooks_config or os.environ.get("THOTH_HOOKS_CONFIG") or None
         asyncio.run(
             _serve_async(
                 args.host,
@@ -139,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_path=config_path,
                 idle_ttl=idle_ttl,
                 resolver_url=resolver_url,
+                hooks_config_path=hooks_config_path,
             )
         )
         return 0

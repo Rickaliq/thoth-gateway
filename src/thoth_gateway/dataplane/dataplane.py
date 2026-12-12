@@ -1310,6 +1310,52 @@ class StudioDataPlane:
                 origin=origin,
             )
             return True
+        if path.startswith("/api/models/load/"):
+            if method != "POST":
+                return False
+            model = unquote(path[len("/api/models/load/") :]).strip("/")
+            resolved = self.resolve_model(model)
+            if resolved is None:
+                await _json_response(
+                    send, 404, {"error": f"model '{model}' not found"}, origin=origin
+                )
+                return True
+            try:
+                payload = _json_body(await _read_body(receive, 65_536))
+            except BodyTooLarge as exc:
+                await _json_response(send, 413, {"error": str(exc)}, origin=origin)
+                return True
+            keep_alive = payload.get("keep_alive")
+            ttl_override: int | None = None
+            if keep_alive is not None:
+                if str(keep_alive).strip().lower() in ("-1", "never", "forever", "inf"):
+                    ttl_override = 0
+                else:
+                    try:
+                        ttl_override = max(0, int(keep_alive))
+                    except (TypeError, ValueError):
+                        ttl_override = None
+            try:
+                generation = await self.registry.acquire(resolved.model_id)
+            except Exception as exc:
+                await _json_response(
+                    send, 502, {"error": f"failed to load model '{resolved.model_id}': {exc}"}, origin=origin
+                )
+                return True
+            try:
+                if ttl_override is not None and hasattr(generation, "ttl_seconds"):
+                    generation.ttl_seconds = ttl_override
+                pid = getattr(getattr(generation, "process", None), "pid", None)
+                ttl = getattr(generation, "ttl_seconds", None)
+            finally:
+                self.registry.release(generation)
+            await _json_response(
+                send,
+                200,
+                {"model": resolved.model_id, "loaded": True, "ttl_seconds": ttl, "pid": pid},
+                origin=origin,
+            )
+            return True
         if path == "/api/models/unload" or path == "/unload":
             stopped = 0
             for item in list(self.registry.snapshot()):

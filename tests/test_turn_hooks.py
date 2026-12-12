@@ -221,3 +221,22 @@ def test_gateway_interceptor_end_to_end() -> None:
     assert r.status_code == 200
     data = r.json()
     assert data["echo_system"] == "GATEWAY_STATIC"
+
+
+def test_manifest_loader_preserves_hooks_section(tmp_path) -> None:
+    from thoth_gateway.runtime.manifest_loader import load_gateway_config
+
+    manifest = tmp_path / "thoth.yaml"
+    manifest.write_text(
+        "idle_ttl_seconds: 60\n"
+        "hooks:\n"
+        "  enabled: true\n"
+        "  static_instructions:\n"
+        "    - FROM_MANIFEST\n",
+        encoding="utf-8",
+    )
+    settings, entries = load_gateway_config(manifest)
+    assert entries == []
+    assert settings["hooks"]["enabled"] is True
+    cfg = TurnHooksConfig.from_dict(settings["hooks"])
+    assert cfg.static_instructions == ["FROM_MANIFEST"]
