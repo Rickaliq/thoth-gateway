@@ -5,6 +5,11 @@ All notable changes to `thoth-gateway` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-13
+
+### Fixed
+- **Packaging Dependencies**: Added missing `aiohttp>=3.9.0` runtime dependency to `pyproject.toml` (required by `thoth_gateway.dataplane.transport`).
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
