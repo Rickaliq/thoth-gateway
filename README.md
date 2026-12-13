@@ -1,8 +1,8 @@
 # thoth-gateway
 
-**Single-port local AI model-serving gateway** with manifest-based engine supervision, GPU/VRAM admission, API key lifecycle management, and a streaming ASGI dataplane for OpenAI-compatible inference.
+**Single-port local AI model-serving gateway** with manifest-based engine supervision, GPU/VRAM admission, crash-safe process leases, dynamic role resolution, turn hooks, and a streaming ASGI dataplane for OpenAI-compatible inference.
 
-Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and measurement, `thoth-gateway` consolidates fragmented local inference endpoints (model proxy, process supervisor, and auth) into one clean, MIT-licensed Python package listening on port `18380`.
+Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and measurement, `thoth-gateway` consolidates fragmented local inference endpoints (model proxy, process supervisor, VRAM admission, and auth) into one clean, MIT-licensed Python package listening on port `18380`.
 
 ![thoth-gateway lazy-spawn and idle-TTL demo](assets/demo.gif)
 
@@ -10,12 +10,21 @@ Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and mea
 
 ## Key Features
 
-- **Unified Single-Port Gateway (`:18380`)**: Serves `/health`, `/metrics`, `/api/keys*`, `/api/proxy`, and `/v1/*` OpenAI-compatible inference routes from a single FastAPI + ASGI process.
-- **Lazy-Spawn & Idle-TTL Eviction**: Automatically spawns local engines on first request from `thoth.yaml` and unloads idle models after `idle_ttl_seconds` (or `--idle-ttl`) for unattended 24/7 homelab operation.
-- **Prometheus Metrics (`/metrics`)**: Zero-dependency Prometheus exposition endpoint (`thoth_requests_total`, `thoth_requests_inflight`, `thoth_models_loaded`, `thoth_model_loaded`, `thoth_idle_ttl_seconds`).
+- **Unified Single-Port Gateway (`:18380`)**: Serves `/health`, `/metrics`, `/api/keys*`, `/api/proxy`, `/api/runtime/lanes`, `/api/roles/*`, `/api/admin/*`, and `/v1/*` OpenAI-compatible inference routes from a single FastAPI + ASGI process.
+- **Lazy-Spawn & Idle-TTL Eviction**: Automatically spawns local engines on first request from `thoth.yaml` (or dynamic resolver) and unloads idle models after `idle_ttl_seconds` (or `--idle-ttl`) for unattended 24/7 homelab operation.
+- **Crash-Safe State Leases & Orphan Reconciliation**:
+  - Durable file-backed leases (`runtime/leases/<pid>.json`) via `StateLeaseStore` tracking `model_id`, `pid`, `pgid`, `/proc/<pid>/stat` `start_ticks` (PID-reuse safe), `gateway_pid`, and `expires_at`.
+  - Linux `PR_SET_PDEATHSIG` (`SIGTERM`) in `ProcessRegistry._start()` so child engines are signaled immediately if the gateway dies unexpectedly.
+  - Clean shutdown teardown (`ProcessRegistry.close()` + `reconcile_orphans()`), automatic startup orphan cleanup, and `reap_dead_gateway_orphans()` for external watchdogs.
+- **Dynamic Role Resolution & Runtime Spec Provisioning**:
+  - Integrates with a `0-inference` control plane via `--resolver-url` (`DynamicModelResolver`) with `/api/roles/{role_id}/ensure-loaded` and `/api/admin/invalidate-cache`.
+  - Runtime spec validation and provisioning via `/api/admin/validate-spec` and `/api/admin/ensure-spec` (fail-loud validation, spec-override routing, boot-time sampling flag stripping).
+- **Workstation VRAM Envelopes & Admission**: Pre-flight memory estimation and GPU reservation tracking (`vram.py`, `vram_estimates.py`) with `workstation_envelope` margins (`idle`, `work`, `heavy`).
+- **Turn Hooks & Layer Controls**:
+  - Optional `TurnHookPipeline` (`--hooks-config`) supporting pre/post-turn and streaming hook interception on `/v1/chat/completions`.
+  - Runtime layer controls (`layers.py`) exposed via `/api/admin/layers`.
+- **Prometheus Metrics (`/metrics`)**: Zero-dependency Prometheus exposition endpoint (`thoth_gateway_info`, `thoth_requests_total`, `thoth_requests_inflight`, `thoth_models_loaded`, `thoth_model_loaded`, `thoth_idle_ttl_seconds`).
 - **Native Streaming ASGI Dataplane**: Zero-copy SSE streaming, request routing, token usage accounting, latency/TTFT observation, and concurrency control via `StudioDataPlane`.
-- **Manifest-Based Process Supervision**: Lifecycle management (`ProcessRegistry`, `LaunchSpec`, `EngineLauncher`, `manifests`) for `llama.cpp` and compatible local inference runtimes.
-- **VRAM & GPU Admission**: Pre-flight memory estimation and GPU reservation tracking (`vram.py`, `vram_estimates.py`).
 - **API Key Management**: Built-in `KeyStore` with key creation, rotation, and revocation endpoints (`/api/keys`).
 - **Optional Legacy Port Bridge**: Supports `--legacy-proxy-port 2000` (off by default) for gradual migration of older clients.
 
@@ -24,19 +33,30 @@ Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and mea
 ## Architecture
 
 ```text
-Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, etc.)
+Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, 0-harness, etc.)
                         │
                         ▼
         http://127.0.0.1:18380  (thoth-gateway)
-        ├── GET  /health           Gateway liveness & version
-        ├── GET  /metrics          Prometheus metrics exposition
-        ├── GET  /api/proxy        Running model & dataplane status
-        ├── *    /api/keys*        API key create / rotate / delete
-        └── *    /v1/*             StudioDataPlane (streaming ASGI)
-                                        │
-                                        ▼
-                               ProcessRegistry
-                          (llama-server / engines)
+        ├── GET    /health                        Gateway liveness & version
+        ├── GET    /metrics                       Prometheus metrics exposition
+        ├── GET    /api/proxy                     Running model & dataplane status
+        ├── GET    /api/runtime/lanes             Configured GPU/runtime lanes
+        ├── POST   /api/roles/{role_id}/ensure-loaded
+        ├── *      /api/keys*                     API key create / rotate / delete
+        ├── *      /api/admin/ensure-spec*        Dynamic runtime spec provisioning
+        ├── POST   /api/admin/validate-spec       Pre-flight LaunchSpec validation
+        ├── GET    /api/admin/leases              Inspect active/stale process leases
+        ├── POST   /api/admin/leases/reconcile    Reap orphaned engine process groups
+        ├── *      /api/admin/layers              Runtime layer controls
+        ├── POST   /api/admin/invalidate-cache    Invalidate dynamic resolver cache
+        └── *      /v1/*                          StudioDataPlane (streaming ASGI + hooks)
+                                                        │
+                                                        ▼
+                                               ProcessRegistry
+                                          (StateLeaseStore + PR_SET_PDEATHSIG)
+                                                        │
+                                                        ▼
+                                            llama-server / local engines
 ```
 
 ---
@@ -61,10 +81,14 @@ Start the gateway standalone with a `thoth.yaml` manifest (see [`thoth.example.y
 thoth-gateway serve --config thoth.example.yaml --port 18380 --idle-ttl 300
 ```
 
-Or run without a manifest (for custom `create_gateway_app` / companion integrations):
+Or connect to a `0-inference` control plane with a fallback manifest and turn hooks:
 
 ```bash
-thoth-gateway serve --port 18380
+thoth-gateway serve \
+  --port 18380 \
+  --resolver-url http://127.0.0.1:18381 \
+  --config thoth.yaml \
+  --hooks-config hooks.yaml
 ```
 
 Optionally expose the legacy proxy port (`2000`) during migration:
@@ -73,15 +97,29 @@ Optionally expose the legacy proxy port (`2000`) during migration:
 thoth-gateway serve --port 18380 --legacy-proxy-port 2000
 ```
 
-Verify health and proxy status:
+Verify health, proxy status, and leases:
 
 ```bash
 curl http://127.0.0.1:18380/health
-# {"status":"ok","gateway":"thoth-gateway","version":"0.1.0"}
+# {"status":"ok","gateway":"thoth-gateway","version":"0.6.0"}
 
 curl http://127.0.0.1:18380/api/proxy
 # {"online":true,"gateway":"thoth-gateway","running":[]}
+
+curl http://127.0.0.1:18380/api/admin/leases
 ```
+
+### CLI Options (`thoth-gateway serve`)
+
+| Flag | Env Var | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--host` | — | `127.0.0.1` | Bind host |
+| `--port` | — | `18380` | Primary gateway port |
+| `--config` | `THOTH_CONFIG` | `None` | Path to `thoth.yaml` manifest (also fallback when `--resolver-url` is set) |
+| `--resolver-url` | `THOTH_RESOLVER_URL` | `http://127.0.0.1:18381` | `0-inference` control-plane URL |
+| `--idle-ttl` | — | `None` | Unload idle models after `N` seconds (overrides `thoth.yaml`) |
+| `--legacy-proxy-port` | — | `None` | Optional transition port (e.g. `2000`) serving the same ASGI app |
+| `--hooks-config` | `THOTH_HOOKS_CONFIG` | `None` | Optional hooks YAML path (overrides `hooks:` in `thoth.yaml`) |
 
 Embed into an existing FastAPI application:
 
@@ -98,6 +136,12 @@ app = create_gateway_app()
 ```bash
 pytest -v
 ```
+
+---
+
+## Changelog & Releases
+
+See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/Rickaliq/thoth-gateway/releases) for versioned release notes.
 
 ---
 
