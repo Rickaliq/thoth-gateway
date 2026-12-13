@@ -86,10 +86,13 @@ class UpstreamTransport(httpx.AsyncBaseTransport):
         timeouts = request.extensions.get("timeout", {})
         acquired = False
         try:
-            async with asyncio.timeout(timeouts.get("pool")):
+            pool_timeout = timeouts.get("pool")
+            if pool_timeout is None:
                 await self._slots.acquire()
-                acquired = True
-        except TimeoutError as exc:
+            else:
+                await asyncio.wait_for(self._slots.acquire(), timeout=pool_timeout)
+            acquired = True
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             if acquired:
                 self._slots.release()
             raise httpx.PoolTimeout(

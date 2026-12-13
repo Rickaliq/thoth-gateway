@@ -5,6 +5,11 @@ All notable changes to `thoth-gateway` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-13
+
+### Fixed
+- **Python 3.10 Compatibility**: Replaced `asyncio.timeout()` (Python 3.11+) in `dataplane.py` and `transport.py` with `asyncio.wait_for()` and handled `asyncio.TimeoutError` explicitly.
+
 ## [0.6.1] - 2026-12-13
 
 ### Fixed

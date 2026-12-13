@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thoth-gateway"
-version = "0.6.1"
+version = "0.6.2"
 description = "Single-port local AI model-serving gateway with manifest-based engine supervision, VRAM admission, and OpenAI/Anthropic/Audio APIs."
 readme = "README.md"
 license = { file = "LICENSE" }

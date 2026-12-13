@@ -900,7 +900,8 @@ class StudioDataPlane:
             self._queued[trace.get("id", str(id(scope)))] = self._ticket
             queued = True
             trace.update(state="queued", queue_position=self._waiting, phase_started_at=time.time())
-            async with asyncio.timeout(self.queue_timeout):
+            async def _acquire_slots() -> None:
+                nonlocal global_slot, model_slot
                 if self._global_slots is not None:
                     await self._global_slots.acquire()
                     global_slot = True
@@ -908,6 +909,11 @@ class StudioDataPlane:
                 if enter_request is not None:
                     await enter_request(resolved.model_id)
                     model_slot = True
+
+            if self.queue_timeout is None:
+                await _acquire_slots()
+            else:
+                await asyncio.wait_for(_acquire_slots(), timeout=self.queue_timeout)
             self._waiting -= 1
             self._queued.pop(trace.get("id", str(id(scope))), None)
             queued = False
