@@ -174,6 +174,45 @@ def create_gateway_app(
             status_code=200,
         )
 
+    @app.post("/api/admin/validate-spec")
+    async def admin_validate_spec(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body", "code": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "JSON body must be an object", "code": "invalid_json"}, status_code=400)
+        launch_spec = body.get("launch_spec")
+        if not isinstance(launch_spec, dict) or not launch_spec:
+            return JSONResponse(
+                {"ok": False, "error": "launch_spec object is required.", "code": "missing_launch_spec"},
+                status_code=400,
+            )
+        model_id = str(
+            body.get("studio_model_id")
+            or body.get("model_id")
+            or launch_spec.get("model_id")
+            or ""
+        ).strip()
+        if not model_id:
+            return JSONResponse(
+                {"ok": False, "error": "model_id is required.", "code": "missing_model_id"},
+                status_code=400,
+            )
+        if not str(launch_spec.get("executable") or "").strip() or not isinstance(launch_spec.get("argv"), list):
+            return JSONResponse(
+                {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
+                status_code=400,
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "model_id": model_id,
+                "config_sha256": str(body.get("config_sha256") or "").strip(),
+            },
+            status_code=200,
+        )
+
     @app.post("/api/admin/ensure-spec")
     async def admin_ensure_spec(request: Request) -> JSONResponse:
         if proc_registry is None:
@@ -194,16 +233,27 @@ def create_gateway_app(
                 {"ok": False, "error": "model_id is required.", "code": "missing_model_id"},
                 status_code=400,
             )
+        if not launch_spec or not str(launch_spec.get("executable") or "").strip() or not isinstance(launch_spec.get("argv"), list):
+            return JSONResponse(
+                {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
+                status_code=400,
+            )
         config_sha256 = str(body.get("config_sha256") or "").strip()
         sampling_defaults = body.get("sampling_defaults") or launch_spec.get("sampling_defaults") or {}
         thinking_defaults = body.get("thinking_defaults") or launch_spec.get("thinking_defaults") or {}
-        gen, reloaded = await proc_registry.ensure_spec(
-            model_id,
-            launch_spec=launch_spec,
-            config_sha256=config_sha256,
-            sampling_defaults=sampling_defaults if isinstance(sampling_defaults, dict) else {},
-            thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
-        )
+        try:
+            gen, reloaded = await proc_registry.ensure_spec(
+                model_id,
+                launch_spec=launch_spec,
+                config_sha256=config_sha256,
+                sampling_defaults=sampling_defaults if isinstance(sampling_defaults, dict) else {},
+                thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
+                status_code=500,
+            )
         gen.inflight = max(0, int(gen.inflight) - 1)
         return JSONResponse(
             {
