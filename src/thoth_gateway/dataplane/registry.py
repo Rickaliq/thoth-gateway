@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import ctypes
 import math
 import os
 import re
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import httpx
@@ -25,8 +28,34 @@ import httpx
 from logging import getLogger as get_logger
 from thoth_gateway.runtime.launch_spec import LaunchSpec
 from thoth_gateway.dataplane.ring import EventRing
+from thoth_gateway.dataplane.state_lease import StateLeaseStore, read_proc_start_ticks
 
 logger = get_logger(__name__)
+
+_PR_SET_PDEATHSIG = 1
+_LIBC = None
+if sys.platform.startswith("linux"):
+    try:
+        _LIBC = ctypes.CDLL(None)
+    except OSError:
+        _LIBC = None
+
+
+def _make_pdeathsig_preexec(parent_pid: int) -> Optional[Callable[[], None]]:
+    """Return a preexec_fn that delivers SIGTERM to the child if the parent dies."""
+    libc = _LIBC
+    if libc is None:
+        return None
+
+    def _set_pdeathsig() -> None:
+        try:
+            libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        except Exception:
+            return
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    return _set_pdeathsig
 
 
 class RegistryError(RuntimeError):
@@ -202,6 +231,7 @@ class ProcessRegistry:
         per_model_concurrency: Optional[int] = None,
         queue_timeout: float = 30.0,
         admission: Optional[Any] = None,
+        state_dir: Optional[str | Path] = None,
     ) -> None:
         self._launch_factory = launch_factory
         self.readiness_timeout = readiness_timeout
@@ -210,6 +240,9 @@ class ProcessRegistry:
         self.max_loaded_models = max_loaded_models
         self.per_model_concurrency = per_model_concurrency
         self.queue_timeout = queue_timeout
+        self._lease_store: Optional[StateLeaseStore] = (
+            StateLeaseStore(state_dir) if state_dir else None
+        )
         self._active: dict[str, Generation] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._loads: dict[str, asyncio.Task] = {}
@@ -241,6 +274,22 @@ class ProcessRegistry:
             binder = getattr(admission, "bind_activity", None)
             if binder is not None:
                 binder(self._record_admission_activity)
+
+    def reconcile_orphans(self, *, kill_grace_s: float = 2.0) -> list[dict[str, Any]]:
+        """Reap any orphaned engine processes recorded in durable state leases."""
+        if self._lease_store is None:
+            return []
+        active_pids = set(self._generations.keys())
+        return self._lease_store.reconcile_orphans(
+            kill_grace_s=kill_grace_s,
+            active_pids=active_pids,
+        )
+
+    def list_leases(self) -> list[dict[str, Any]]:
+        """Return durable state leases currently recorded on disk."""
+        if self._lease_store is None:
+            return []
+        return self._lease_store.list_leases()
 
     def set_launch_observer(
         self, observer: Optional[Callable[[LaunchSpec, str, int], None]]
@@ -707,6 +756,11 @@ class ProcessRegistry:
         generation.last_used = time.monotonic()
         if generation.inflight == 0:
             generation._drained.set()
+        if self._lease_store is not None and generation.lease_expires_at is None:
+            self._lease_store.update_lease(
+                generation.process.pid,
+                ttl_seconds=self.idle_ttl,
+            )
 
     async def stop(self, model_id: str) -> bool:
         task = self._stops.get(model_id)
@@ -777,7 +831,17 @@ class ProcessRegistry:
             text=True,
             bufsize=1,
             start_new_session=True,
+            preexec_fn=_make_pdeathsig_preexec(os.getpid()),
         )
+        if self._lease_store is not None:
+            self._lease_store.write_lease(
+                model_id=spec.model_id,
+                pid=process.pid,
+                pgid=process.pid,
+                start_ticks=read_proc_start_ticks(process.pid),
+                executable=spec.executable,
+                ttl_seconds=self.idle_ttl,
+            )
         generation = Generation(
             spec.model_id,
             revision,
@@ -1032,6 +1096,8 @@ class ProcessRegistry:
                 watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
             self._generations.pop(process.pid, None)
+            if self._lease_store is not None:
+                self._lease_store.remove_lease(process.pid)
             if self._starting.get(generation.model_id) is generation:
                 self._starting.pop(generation.model_id, None)
             if self._active.get(generation.model_id) is generation:
@@ -1116,6 +1182,12 @@ class ProcessRegistry:
         expires_at = time.monotonic() + bounded
         generation.lease_expires_at = expires_at
         generation.lease_owner = owner
+        if self._lease_store is not None:
+            self._lease_store.update_lease(
+                generation.process.pid,
+                ttl_seconds=bounded,
+                owner=owner,
+            )
         return expires_at
 
     async def release_lease(
@@ -1132,6 +1204,13 @@ class ProcessRegistry:
             return False
         generation.lease_expires_at = None
         generation.lease_owner = None
+        if self._lease_store is not None:
+            self._lease_store.update_lease(
+                generation.process.pid,
+                ttl_seconds=self.idle_ttl,
+                owner="thoth",
+                clear_expiry=(self.idle_ttl is None),
+            )
         if unload_if_idle and not generation.inflight:
             return await self.stop(model_id)
         return True

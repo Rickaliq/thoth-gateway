@@ -41,6 +41,12 @@ async def _serve_async(
 
         effective_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
         ttl_val = effective_ttl if effective_ttl and effective_ttl > 0 else None
+        import os
+        from pathlib import Path
+
+        state_dir = os.environ.get("THOTH_STATE_DIR") or str(
+            (Path(config_path).resolve().parent if config_path else Path.cwd()) / "runtime" / "leases"
+        )
 
         if resolver_url:
             from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider
@@ -52,6 +58,7 @@ async def _serve_async(
             proc_registry = ProcessRegistry(
                 dynamic_provider.build_launch_factory(),
                 idle_ttl=ttl_val,
+                state_dir=state_dir,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
@@ -62,6 +69,7 @@ async def _serve_async(
             proc_registry = ProcessRegistry(
                 build_launch_factory(entries),
                 idle_ttl=ttl_val,
+                state_dir=state_dir,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,

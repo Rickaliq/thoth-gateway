@@ -329,6 +329,16 @@ def create_gateway_app(
         }
         return state
 
+    @app.get("/api/admin/leases")
+    def get_admin_leases() -> dict[str, Any]:
+        leases = proc_registry.list_leases() if proc_registry is not None and hasattr(proc_registry, "list_leases") else []
+        return {"ok": True, "leases": leases}
+
+    @app.post("/api/admin/leases/reconcile")
+    def post_admin_reconcile_leases() -> dict[str, Any]:
+        actions = proc_registry.reconcile_orphans() if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans") else []
+        return {"ok": True, "actions": actions}
+
     @app.get("/api/admin/layers")
     def get_admin_layers() -> dict[str, Any]:
         return _layers_payload()
@@ -364,13 +374,26 @@ def create_gateway_app(
     # Register request tracking last so it is outermost around _TurnHookMiddleware.
     app.add_middleware(_TrackRequestsMiddleware)
 
-    if proc_registry is not None and (hasattr(proc_registry, "shutdown") or hasattr(proc_registry, "stop_all")):
+    if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans"):
+        @app.on_event("startup")
+        async def _reconcile_orphans_on_startup() -> None:
+            proc_registry.reconcile_orphans()
+
+    if proc_registry is not None and (
+        hasattr(proc_registry, "close")
+        or hasattr(proc_registry, "shutdown")
+        or hasattr(proc_registry, "stop_all")
+    ):
         @app.on_event("shutdown")
         async def _shutdown_registry() -> None:
-            if hasattr(proc_registry, "shutdown"):
+            if hasattr(proc_registry, "close"):
+                await proc_registry.close()
+            elif hasattr(proc_registry, "shutdown"):
                 await proc_registry.shutdown()
             elif hasattr(proc_registry, "stop_all"):
                 await proc_registry.stop_all()
+            if hasattr(proc_registry, "reconcile_orphans"):
+                proc_registry.reconcile_orphans()
 
     if dataplane is not None:
         app.mount("/", dataplane)
