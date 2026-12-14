@@ -904,6 +904,12 @@ def _resolve_mmproj_path(
     return _resolve_companion_path(model, hf_id, hf_repo_arg, "mmproj_filename")
 
 
+def _resolve_lora_path(
+    model: Any, hf_id: Optional[str], hf_repo_arg: Optional[str]
+) -> Optional[str]:
+    return _resolve_companion_path(model, hf_id, hf_repo_arg, "lora_filename")
+
+
 def _resolve_draft_companion(
     model: Any, hf_id: Optional[str], hf_repo_arg: Optional[str]
 ) -> tuple[Optional[str], Optional[str]]:
