@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from thoth_gateway import __version__
@@ -254,6 +254,10 @@ def create_gateway_app(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
                 status_code=500,
             )
+        if bool(body.get("always_resident") or launch_spec.get("always_resident")) and hasattr(
+            proc_registry, "set_always_resident"
+        ):
+            proc_registry.set_always_resident(model_id, True)
         gen.inflight = max(0, int(gen.inflight) - 1)
         return JSONResponse(
             {
@@ -365,6 +369,88 @@ def create_gateway_app(
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse(_layers_payload(), status_code=200)
+
+    @app.websocket("/v1/realtime")
+    async def realtime_websocket_proxy(websocket: WebSocket) -> None:
+        if proc_registry is None:
+            await websocket.close(code=1013, reason="ProcessRegistry is not configured")
+            return
+        import asyncio
+        import websockets
+
+        requested_model = str(websocket.query_params.get("model") or "").strip()
+        if not requested_model:
+            # Prefer an active always-resident or omni model, else default to Q8_0 omni
+            active = getattr(proc_registry, "_active", {}) or {}
+            resident = getattr(proc_registry, "_always_resident_models", set()) or set()
+            for candidate in (*resident, *active.keys()):
+                if "omni" in candidate.lower() or "realtime" in candidate.lower() or candidate in resident:
+                    requested_model = candidate
+                    break
+            if not requested_model:
+                requested_model = "atomicchat-lfm3-omni-2b-gguf-q8-0"
+
+        resolved_id = requested_model
+        resolve_fn = getattr(dataplane, "_resolve_model", None) if dataplane is not None else None
+        if callable(resolve_fn):
+            try:
+                resolved = resolve_fn(requested_model)
+                if resolved is not None and getattr(resolved, "model_id", None):
+                    resolved_id = str(resolved.model_id)
+            except Exception:
+                pass
+
+        try:
+            gen = await proc_registry.acquire(resolved_id)
+        except Exception as exc:
+            await websocket.close(code=1011, reason=f"Model unavailable: {exc}"[:120])
+            return
+
+        await websocket.accept()
+        query = f"?{websocket.url.query}" if websocket.url.query else ""
+        upstream_url = f"ws://127.0.0.1:{gen.port}/v1/realtime{query}"
+        try:
+            async with websockets.connect(upstream_url, max_size=None) as upstream_ws:
+                async def _client_to_upstream() -> None:
+                    try:
+                        while True:
+                            msg = await websocket.receive()
+                            msg_type = msg.get("type")
+                            if msg_type == "websocket.disconnect":
+                                break
+                            if msg.get("text") is not None:
+                                await upstream_ws.send(msg["text"])
+                            elif msg.get("bytes") is not None:
+                                await upstream_ws.send(msg["bytes"])
+                    except WebSocketDisconnect:
+                        pass
+
+                async def _upstream_to_client() -> None:
+                    async for data in upstream_ws:
+                        if isinstance(data, bytes):
+                            await websocket.send_bytes(data)
+                        else:
+                            await websocket.send_text(str(data))
+
+                t_c2u = asyncio.create_task(_client_to_upstream())
+                t_u2c = asyncio.create_task(_upstream_to_client())
+                done, pending = await asyncio.wait(
+                    {t_c2u, t_u2c},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    exc = task.exception()
+                    if exc is not None and not isinstance(exc, (WebSocketDisconnect, websockets.ConnectionClosed)):
+                        raise exc
+        except Exception:
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+        finally:
+            proc_registry.release(gen)
 
     register_hook_interceptor(app, hook_pipeline, layer_controller=controller)
 

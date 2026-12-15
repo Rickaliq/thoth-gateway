@@ -21,7 +21,7 @@ import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 import httpx
 
@@ -204,6 +204,7 @@ class Generation:
     admission_token: Optional[Any] = field(default=None, repr=False)
     lease_expires_at: Optional[float] = None
     lease_owner: Optional[str] = None
+    always_resident: bool = False
     _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
     _terminated: bool = False
     _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -232,6 +233,7 @@ class ProcessRegistry:
         queue_timeout: float = 30.0,
         admission: Optional[Any] = None,
         state_dir: Optional[str | Path] = None,
+        always_resident_models: Optional[Iterable[str]] = None,
     ) -> None:
         self._launch_factory = launch_factory
         self.readiness_timeout = readiness_timeout
@@ -266,6 +268,7 @@ class ProcessRegistry:
         self._background: set[asyncio.Task[None]] = set()
         self._observer: Optional[Callable[[LaunchSpec, str, int], None]] = None
         self._spec_overrides: dict[str, dict[str, Any]] = {}
+        self._always_resident_models: set[str] = set(always_resident_models or ())
         # VRAM admission runs after the LaunchSpec is known and before any
         # process is spawned. It is optional so CPU-only and test registries are
         # unchanged; ``off`` is the manager's default.
@@ -757,9 +760,11 @@ class ProcessRegistry:
         if generation.inflight == 0:
             generation._drained.set()
         if self._lease_store is not None and generation.lease_expires_at is None:
+            is_resident = generation.always_resident or generation.model_id in self._always_resident_models
             self._lease_store.update_lease(
                 generation.process.pid,
-                ttl_seconds=self.idle_ttl,
+                ttl_seconds=None if is_resident else self.idle_ttl,
+                clear_expiry=is_resident,
             )
 
     async def stop(self, model_id: str) -> bool:
@@ -833,6 +838,7 @@ class ProcessRegistry:
             start_new_session=True,
             preexec_fn=_make_pdeathsig_preexec(os.getpid()),
         )
+        is_resident = spec.model_id in self._always_resident_models
         if self._lease_store is not None:
             self._lease_store.write_lease(
                 model_id=spec.model_id,
@@ -840,7 +846,7 @@ class ProcessRegistry:
                 pgid=process.pid,
                 start_ticks=read_proc_start_ticks(process.pid),
                 executable=spec.executable,
-                ttl_seconds=self.idle_ttl,
+                ttl_seconds=None if is_resident else self.idle_ttl,
             )
         generation = Generation(
             spec.model_id,
@@ -850,6 +856,7 @@ class ProcessRegistry:
             spec.engine_id,
             engine_install_id=getattr(spec, "engine_install_id", "") or "",
             admission_token=admission_token,
+            always_resident=is_resident,
         )
         # A restarted build may expose a different optional counting route than
         # the previous process under the same nominal revision. Re-probe once.
@@ -1215,6 +1222,29 @@ class ProcessRegistry:
             return await self.stop(model_id)
         return True
 
+    def set_always_resident(self, model_id: str, enabled: bool = True) -> None:
+        """Mark or unmark a model as always_resident (exempt from idle TTL eviction)."""
+        if enabled:
+            self._always_resident_models.add(model_id)
+        else:
+            self._always_resident_models.discard(model_id)
+        generation = self._active.get(model_id)
+        if generation is not None:
+            generation.always_resident = enabled
+            if self._lease_store is not None and generation.lease_expires_at is None:
+                self._lease_store.update_lease(
+                    generation.process.pid,
+                    ttl_seconds=None if enabled else self.idle_ttl,
+                    clear_expiry=enabled or (self.idle_ttl is None),
+                )
+
+    def is_always_resident(self, model_id: str) -> bool:
+        generation = self._active.get(model_id)
+        return bool(
+            (generation is not None and generation.always_resident)
+            or model_id in self._always_resident_models
+        )
+
     async def _reap_idle(self) -> None:
         while not self._closed:
             await asyncio.sleep(min(max(self.idle_ttl or 1.0, 0.1), 5.0))
@@ -1222,6 +1252,8 @@ class ProcessRegistry:
             expired = []
             for model_id, generation in self._active.items():
                 if generation.inflight:
+                    continue
+                if generation.always_resident or model_id in self._always_resident_models:
                     continue
                 if generation.lease_expires_at is not None:
                     if now < generation.lease_expires_at:

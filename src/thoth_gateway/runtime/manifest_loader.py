@@ -35,6 +35,7 @@ class ModelEntry:
     ready_timeout: float = 300.0
     shutdown_timeout: float = 15.0
     placement_id: str = ""
+    always_resident: bool = False
 
 
 def _parse_cmd(raw_cmd: Any) -> List[str]:
@@ -89,6 +90,7 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
                 health_path=str(item.get("health_path", "/health")),
                 ready_timeout=float(item.get("ready_timeout", 300.0)),
                 shutdown_timeout=float(item.get("shutdown_timeout", 15.0)),
+                always_resident=bool(item.get("always_resident", False)),
             )
         )
     return settings, entries

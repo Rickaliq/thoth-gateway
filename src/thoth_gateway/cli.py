@@ -48,6 +48,7 @@ async def _serve_async(
             (Path(config_path).resolve().parent if config_path else Path.cwd()) / "runtime" / "leases"
         )
 
+        always_resident = {e.id for e in entries if e.always_resident}
         if resolver_url:
             from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider
 
@@ -59,6 +60,7 @@ async def _serve_async(
                 dynamic_provider.build_launch_factory(),
                 idle_ttl=ttl_val,
                 state_dir=state_dir,
+                always_resident_models=always_resident,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
@@ -70,6 +72,7 @@ async def _serve_async(
                 build_launch_factory(entries),
                 idle_ttl=ttl_val,
                 state_dir=state_dir,
+                always_resident_models=always_resident,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
