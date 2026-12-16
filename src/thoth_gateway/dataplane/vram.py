@@ -133,6 +133,7 @@ class VramAdmission:
             "idle": {"amd": 1024, "nvidia": 0},
             "work": {"amd": 2560, "nvidia": 0},
             "heavy": {"amd": 16384, "nvidia": 0},
+            "gaming": {"amd": 16384, "nvidia": 0},
         }
         self._overrides: Dict[str, int] = {}
         self._observed: Dict[str, Dict[str, Any]] = {}
@@ -173,10 +174,12 @@ class VramAdmission:
             self._workstation_envelope = envelope
 
     def set_workstation_envelope(self, envelope: str) -> str:
-        """Set the active workstation envelope ('idle', 'work', or 'heavy')."""
+        """Set the active workstation envelope ('idle', 'work', 'heavy', or 'gaming')."""
         normalized = str(envelope or "work").strip().lower()
         if normalized not in self._envelope_margins_mib:
-            raise ValueError(f"Invalid workstation_envelope {envelope!r}; expected 'idle', 'work', or 'heavy'.")
+            raise ValueError(
+                f"Invalid workstation_envelope {envelope!r}; expected 'idle', 'work', 'heavy', or 'gaming'."
+            )
         with self._lock:
             self._workstation_envelope = normalized
             return self._workstation_envelope

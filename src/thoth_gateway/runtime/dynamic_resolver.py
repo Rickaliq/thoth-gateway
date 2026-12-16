@@ -202,6 +202,19 @@ class DynamicControlPlaneProvider:
             role_id, hw_id = parsed
             rec = self.resolve_role_payload(role_id, hardware_id=hw_id)
             if rec is None:
+                canonical_fb = self._fallback_aliases.get(requested)
+                if canonical_fb is not None:
+                    prov = {
+                        "resolved_model": canonical_fb,
+                        "role_id": role_id,
+                        "hardware_id": hw_id,
+                        "config_sha256": "",
+                        "resolution_source": "fallback-manifest",
+                    }
+                    with self._lock:
+                        self._provenance_by_model[canonical_fb] = prov
+                    LAST_RESOLVED_PROVENANCE.set(prov)
+                    return ResolvedModel(model_id=canonical_fb, engine_id="custom", request_name=requested)
                 return None
             target = str(rec.get("studio_model_id") or rec.get("model_id") or "").strip()
             if not target:

@@ -330,6 +330,31 @@ def create_gateway_app(
             await stop_fn(model_id)
         return JSONResponse({"ok": True, "model_id": model_id, "cleared": True}, status_code=200)
 
+    @app.post("/api/admin/workstation-envelope")
+    async def admin_set_workstation_envelope(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict) or "envelope" not in body:
+            return JSONResponse({"ok": False, "error": "missing_envelope"}, status_code=400)
+        vram = getattr(proc_registry, "vram", None) if proc_registry is not None else None
+        if vram is None:
+            return JSONResponse({"ok": False, "error": "vram_admission_unavailable"}, status_code=503)
+        try:
+            active = vram.set_workstation_envelope(str(body["envelope"]))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "ok": True,
+                "envelope": active,
+                "amd_margin_mib": vram.effective_margin_mib("amd"),
+                "nvidia_margin_mib": vram.effective_margin_mib("nvidia"),
+            },
+            status_code=200,
+        )
+
     @app.get("/metrics")
     def prometheus_metrics() -> PlainTextResponse:
         running = proc_registry.snapshot() if hasattr(proc_registry, "snapshot") else []

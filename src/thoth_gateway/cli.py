@@ -109,15 +109,13 @@ async def _serve_async(
         hook_pipeline=hook_pipeline,
         layer_controller=layer_controller,
     )
+    if legacy_proxy_port is not None:
+        raise SystemExit(
+            "--legacy-proxy-port is retired; 0-thoth serves solely on --port (default 18380)."
+        )
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
     ]
-    if legacy_proxy_port is not None and legacy_proxy_port != port:
-        servers.append(
-            uvicorn.Server(
-                uvicorn.Config(app, host=host, port=legacy_proxy_port, log_level="warning")
-            )
-        )
     await asyncio.gather(*(srv.serve() for srv in servers))
 
 
@@ -329,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument(
         "--resolver-url",
         default=None,
-        help="0-inference control-plane URL (env THOTH_RESOLVER_URL; disabled by default when --config is set).",
+        help="[DEPRECATED] Optional control-plane URL (env THOTH_RESOLVER_URL; off by default).",
     )
     serve_p.add_argument(
         "--idle-ttl",
@@ -341,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         "--legacy-proxy-port",
         type=int,
         default=None,
-        help="Optional transition port (e.g. 2000) serving the same ASGI app.",
+        help="[RETIRED] Legacy transition port is retired; setting it fails closed.",
     )
     serve_p.add_argument(
         "--hooks-config",
@@ -382,10 +380,8 @@ def main(argv: list[str] | None = None) -> int:
             resolver_url = args.resolver_url or None
         elif env_resolver is not None:
             resolver_url = env_resolver or None
-        elif config_path:
-            resolver_url = None
         else:
-            resolver_url = "http://127.0.0.1:18381"
+            resolver_url = None
 
         env_ttl = os.environ.get("THOTH_IDLE_TTL")
         idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
