@@ -12,3 +12,6 @@ venv/
 *.sqlite3
 *.log
 runtime/
+thoth.yaml
+hooks.yaml
+*.local.yaml

@@ -1,0 +1,15 @@
+[Unit]
+Description=thoth-gateway local AI model-serving gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=THOTH_CONFIG=/etc/thoth-gateway/thoth.yaml
+Environment=THOTH_IDLE_TTL=300
+ExecStart=/usr/local/bin/thoth-gateway serve --host 127.0.0.1 --port 18380
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

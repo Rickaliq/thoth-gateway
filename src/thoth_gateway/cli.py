@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
+import shutil
+import socket
 import sys
+from pathlib import Path
 
 import uvicorn
+import yaml
 
 from thoth_gateway.config import DEFAULT_HOST, DEFAULT_PORT
 from thoth_gateway.server import create_gateway_app
@@ -115,6 +121,197 @@ async def _serve_async(
     await asyncio.gather(*(srv.serve() for srv in servers))
 
 
+def _resolve_binary(exe: str) -> str | None:
+    p = Path(exe)
+    if p.is_file() and os.access(p, os.X_OK):
+        return str(p)
+    return shutil.which(exe)
+
+
+def _cmd_validate(config_path: str, hooks_config_path: str | None = None) -> int:
+    from thoth_gateway.runtime.manifest_loader import load_gateway_config
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        settings, entries = load_gateway_config(config_path)
+    except Exception as exc:
+        print(f"ERROR: Failed to load manifest {config_path}: {exc}", file=sys.stderr)
+        return 1
+
+    seen_ids: set[str] = set()
+    seen_aliases: set[str] = set()
+    for entry in entries:
+        if entry.id in seen_ids:
+            errors.append(f"Duplicate model id: {entry.id}")
+        seen_ids.add(entry.id)
+        for alias in entry.aliases:
+            if alias in seen_aliases or alias in seen_ids:
+                warnings.append(f"Alias '{alias}' on '{entry.id}' collides with another id or alias")
+            seen_aliases.add(alias)
+
+        exe = entry.cmd[0]
+        if _resolve_binary(exe) is None:
+            warnings.append(f"[{entry.id}] Executable not found on PATH or disk: {exe}")
+
+        joined = " ".join(entry.cmd)
+        if "${PORT}" not in joined and entry.port is None:
+            warnings.append(f"[{entry.id}] cmd has no ${{PORT}} placeholder and no fixed port")
+
+        for idx, tok in enumerate(entry.cmd):
+            if tok in ("-m", "--model", "--mmproj") and idx + 1 < len(entry.cmd):
+                model_file = Path(entry.cmd[idx + 1])
+                if not model_file.exists():
+                    warnings.append(f"[{entry.id}] Missing weight/mmproj file: {model_file}")
+
+    if hooks_config_path:
+        from thoth_gateway.hooks import TurnHooksConfig
+
+        try:
+            TurnHooksConfig.from_yaml(hooks_config_path)
+        except Exception as exc:
+            errors.append(f"Invalid hooks config {hooks_config_path}: {exc}")
+    elif isinstance(settings.get("hooks"), dict):
+        from thoth_gateway.hooks import TurnHooksConfig
+
+        try:
+            TurnHooksConfig.from_dict(settings["hooks"])
+        except Exception as exc:
+            errors.append(f"Invalid inline hooks section: {exc}")
+
+    print(f"Manifest: {config_path} ({len(entries)} model(s))")
+    for w in warnings:
+        print(f"WARN: {w}")
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def _cmd_init(
+    output_path: str,
+    models_dir: str | None = None,
+    idle_ttl: int = 300,
+    force: bool = False,
+) -> int:
+    out = Path(output_path)
+    if out.exists() and not force:
+        print(f"ERROR: {out} already exists (pass --force to overwrite).", file=sys.stderr)
+        return 1
+
+    llama_bin = shutil.which("llama-server") or "llama-server"
+    models: list[dict] = []
+
+    if models_dir:
+        root = Path(models_dir).expanduser()
+        if not root.is_dir():
+            print(f"ERROR: --models-dir does not exist: {root}", file=sys.stderr)
+            return 1
+        ggufs = sorted(
+            p for p in root.rglob("*.gguf")
+            if "mmproj" not in p.name.lower()
+        )
+        for idx, gguf in enumerate(ggufs):
+            model_id = gguf.stem
+            aliases = ["default"] if idx == 0 else []
+            entry: dict = {
+                "id": model_id,
+                "cmd": [
+                    llama_bin,
+                    "-m",
+                    str(gguf),
+                    "--host",
+                    "${HOST}",
+                    "--port",
+                    "${PORT}",
+                    "--ctx-size",
+                    "8192",
+                ],
+                "health_path": "/health",
+                "ready_timeout": 120,
+            }
+            if aliases:
+                entry["aliases"] = aliases
+            models.append(entry)
+
+    if not models:
+        models.append(
+            {
+                "id": "example-model",
+                "aliases": ["default"],
+                "cmd": [
+                    llama_bin,
+                    "-m",
+                    "/models/your-model.gguf",
+                    "--host",
+                    "${HOST}",
+                    "--port",
+                    "${PORT}",
+                    "--ctx-size",
+                    "8192",
+                ],
+                "health_path": "/health",
+                "ready_timeout": 120,
+            }
+        )
+
+    payload = {
+        "idle_ttl_seconds": idle_ttl,
+        "models": models,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    print(f"Wrote {out} with {len(models)} model entry(s).")
+    return 0
+
+
+def _cmd_doctor(host: str, port: int, config_path: str | None = None) -> int:
+    print(f"Python: {sys.version.split()[0]}")
+    llama = _resolve_binary("llama-server")
+    print(f"llama-server: {llama or 'NOT FOUND on PATH'}")
+
+    port_free = True
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, port))
+    except OSError:
+        port_free = False
+    print(f"Port {host}:{port}: {'available' if port_free else 'IN USE'}")
+
+    gpu_tools = [t for t in ("nvidia-smi", "rocm-smi", "vulkaninfo") if shutil.which(t)]
+    print(f"GPU tools: {', '.join(gpu_tools) if gpu_tools else 'none detected'}")
+
+    if config_path:
+        return _cmd_validate(config_path)
+    return 0
+
+
+def _cmd_keys(args: argparse.Namespace) -> int:
+    from thoth_gateway.auth import KeyStore
+
+    store = KeyStore()
+    action = args.keys_action
+    if action == "list":
+        print(json.dumps({"keys": store.list_keys()}, indent=2))
+        return 0
+    if action == "create":
+        print(json.dumps(store.create_key(name=args.name), indent=2))
+        return 0
+    if action == "rotate":
+        res = store.rotate_key(args.key_id)
+        if res is None:
+            print(f"ERROR: Key not found: {args.key_id}", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+    if action == "delete":
+        if not store.delete_key(args.key_id):
+            print(f"ERROR: Key not found: {args.key_id}", file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, "deleted": args.key_id}))
+        return 0
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="thoth-gateway",
@@ -132,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument(
         "--resolver-url",
         default=None,
-        help="0-inference control-plane URL (env THOTH_RESOLVER_URL, default http://127.0.0.1:18381).",
+        help="0-inference control-plane URL (env THOTH_RESOLVER_URL; disabled by default when --config is set).",
     )
     serve_p.add_argument(
         "--idle-ttl",
@@ -152,18 +349,44 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to a hooks YAML file (env THOTH_HOOKS_CONFIG; overrides hooks: in thoth.yaml).",
     )
 
+    val_p = sub.add_parser("validate", help="Validate a thoth.yaml manifest and optional hooks config.")
+    val_p.add_argument("--config", required=True, help="Path to thoth.yaml manifest.")
+    val_p.add_argument("--hooks-config", default=None, help="Optional hooks YAML path.")
+
+    init_p = sub.add_parser("init", help="Generate a generic or GGUF-scanned thoth.yaml manifest.")
+    init_p.add_argument("--models-dir", default=None, help="Directory to scan recursively for .gguf models.")
+    init_p.add_argument("--output", default="thoth.yaml", help="Output manifest path (default: thoth.yaml).")
+    init_p.add_argument("--idle-ttl", type=int, default=300, help="Default idle_ttl_seconds (default: 300).")
+    init_p.add_argument("--force", action="store_true", help="Overwrite output file if it exists.")
+
+    doc_p = sub.add_parser("doctor", help="Check runtime environment, GPU/VRAM, binary, and port.")
+    doc_p.add_argument("--host", default=DEFAULT_HOST)
+    doc_p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    doc_p.add_argument("--config", default=None, help="Optional thoth.yaml manifest to validate.")
+
+    keys_p = sub.add_parser("keys", help="Manage local API keys.")
+    keys_sub = keys_p.add_subparsers(dest="keys_action", required=True)
+    keys_sub.add_parser("list", help="List configured API keys.")
+    keys_create = keys_sub.add_parser("create", help="Create a new API key.")
+    keys_create.add_argument("--name", default="default", help="Human-readable key name.")
+    keys_rotate = keys_sub.add_parser("rotate", help="Rotate an existing API key.")
+    keys_rotate.add_argument("key_id", help="Key ID to rotate.")
+    keys_delete = keys_sub.add_parser("delete", help="Delete an API key.")
+    keys_delete.add_argument("key_id", help="Key ID to delete.")
+
     args = parser.parse_args(argv)
     if args.command == "serve":
-        import os
-
         config_path = args.config or os.environ.get("THOTH_CONFIG")
-        resolver_url = (
-            args.resolver_url
-            if args.resolver_url is not None
-            else os.environ.get("THOTH_RESOLVER_URL", "http://127.0.0.1:18381")
-        )
-        if resolver_url == "":
+        env_resolver = os.environ.get("THOTH_RESOLVER_URL")
+        if args.resolver_url is not None:
+            resolver_url = args.resolver_url or None
+        elif env_resolver is not None:
+            resolver_url = env_resolver or None
+        elif config_path:
             resolver_url = None
+        else:
+            resolver_url = "http://127.0.0.1:18381"
+
         env_ttl = os.environ.get("THOTH_IDLE_TTL")
         idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
         hooks_config_path = args.hooks_config or os.environ.get("THOTH_HOOKS_CONFIG") or None
@@ -179,6 +402,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+    if args.command == "validate":
+        return _cmd_validate(args.config, hooks_config_path=args.hooks_config)
+    if args.command == "init":
+        return _cmd_init(
+            args.output,
+            models_dir=args.models_dir,
+            idle_ttl=args.idle_ttl,
+            force=args.force,
+        )
+    if args.command == "doctor":
+        return _cmd_doctor(args.host, args.port, config_path=args.config)
+    if args.command == "keys":
+        return _cmd_keys(args)
     return 1
 
 

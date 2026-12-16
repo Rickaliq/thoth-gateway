@@ -59,6 +59,23 @@ def create_gateway_app(
                 await self.asgi_app(scope, receive, send)
                 return
 
+            path = str(scope.get("path") or "")
+            if path.startswith(("/v1/", "/api/admin/", "/api/roles/", "/api/models/")) or path in (
+                "/api/proxy",
+                "/api/runtime/lanes",
+            ):
+                req_headers = {
+                    k.decode("latin-1"): v.decode("latin-1")
+                    for k, v in (scope.get("headers") or [])
+                }
+                if not keys.verify_headers(req_headers):
+                    resp = JSONResponse(
+                        {"error": {"message": "Invalid or missing API key.", "type": "authentication_error"}},
+                        status_code=401,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
             metrics_state["requests_total"] += 1
             metrics_state["requests_inflight"] += 1
             token = LAST_RESOLVED_PROVENANCE.set(None)

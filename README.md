@@ -25,7 +25,7 @@ Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and mea
   - Runtime layer controls (`layers.py`) exposed via `/api/admin/layers`.
 - **Prometheus Metrics (`/metrics`)**: Zero-dependency Prometheus exposition endpoint (`thoth_gateway_info`, `thoth_requests_total`, `thoth_requests_inflight`, `thoth_models_loaded`, `thoth_model_loaded`, `thoth_idle_ttl_seconds`).
 - **Native Streaming ASGI Dataplane**: Zero-copy SSE streaming, request routing, token usage accounting, latency/TTFT observation, and concurrency control via `StudioDataPlane`.
-- **API Key Management**: Built-in `KeyStore` with key creation, rotation, and revocation endpoints (`/api/keys`).
+- **API Key Management & Bearer Auth**: Built-in `KeyStore` with key creation, rotation, and revocation endpoints (`/api/keys` and `thoth-gateway keys`). When no keys exist, local access is open; once a key is created, `/v1/*`, `/api/admin/*`, `/api/models/*`, `/api/roles/*`, `/api/proxy`, and `/api/runtime/lanes` require `Authorization: Bearer sk-thoth-...`.
 - **Optional Legacy Port Bridge**: Supports `--legacy-proxy-port 2000` (off by default) for gradual migration of older clients.
 
 ---
@@ -41,6 +41,8 @@ Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, 0-harness, etc.)
         ├── GET    /metrics                       Prometheus metrics exposition
         ├── GET    /api/proxy                     Running model & dataplane status
         ├── GET    /api/runtime/lanes             Configured GPU/runtime lanes
+        ├── POST   /api/models/{model_id}/load         Pre-warm / load a manifest model
+        ├── POST   /api/models/{model_id}/unload       Unload a running model
         ├── POST   /api/roles/{role_id}/ensure-loaded
         ├── *      /api/keys*                     API key create / rotate / delete
         ├── *      /api/admin/ensure-spec*        Dynamic runtime spec provisioning
@@ -75,21 +77,26 @@ pip install -e ".[dev]"
 
 ## Quickstart
 
-Start the gateway standalone with a `thoth.yaml` manifest (see [`thoth.example.yaml`](thoth.example.yaml)):
+Generate a manifest from your local `.gguf` directory (or start from [`thoth.example.yaml`](thoth.example.yaml)), validate it, and start the gateway:
 
 ```bash
-thoth-gateway serve --config thoth.example.yaml --port 18380 --idle-ttl 300
+thoth-gateway init --models-dir /models --output thoth.yaml
+thoth-gateway validate --config thoth.yaml
+thoth-gateway doctor --config thoth.yaml
+thoth-gateway serve --config thoth.yaml --port 18380 --idle-ttl 300
 ```
 
-Or connect to a `0-inference` control plane with a fallback manifest and turn hooks:
+Or connect to a `0-inference` control plane with a fallback manifest and turn hooks (see [`hooks.example.yaml`](hooks.example.yaml)):
 
 ```bash
 thoth-gateway serve \
   --port 18380 \
   --resolver-url http://127.0.0.1:18381 \
   --config thoth.yaml \
-  --hooks-config hooks.yaml
+  --hooks-config hooks.example.yaml
 ```
+
+A generic systemd unit template is provided at [`contrib/thoth-gateway.service`](contrib/thoth-gateway.service).
 
 Optionally expose the legacy proxy port (`2000`) during migration:
 
@@ -116,7 +123,7 @@ curl http://127.0.0.1:18380/api/admin/leases
 | `--host` | — | `127.0.0.1` | Bind host |
 | `--port` | — | `18380` | Primary gateway port |
 | `--config` | `THOTH_CONFIG` | `None` | Path to `thoth.yaml` manifest (also fallback when `--resolver-url` is set) |
-| `--resolver-url` | `THOTH_RESOLVER_URL` | `http://127.0.0.1:18381` | `0-inference` control-plane URL |
+| `--resolver-url` | `THOTH_RESOLVER_URL` | `None` (with `--config`), else `http://127.0.0.1:18381` | `0-inference` control-plane URL |
 | `--idle-ttl` | — | `None` | Unload idle models after `N` seconds (overrides `thoth.yaml`) |
 | `--legacy-proxy-port` | — | `None` | Optional transition port (e.g. `2000`) serving the same ASGI app |
 | `--hooks-config` | `THOTH_HOOKS_CONFIG` | `None` | Optional hooks YAML path (overrides `hooks:` in `thoth.yaml`) |

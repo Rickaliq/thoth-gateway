@@ -1,0 +1,29 @@
+# Example standalone turn-hook pipeline for thoth-gateway
+# Use with: thoth-gateway serve --config thoth.example.yaml --hooks-config hooks.example.yaml
+
+enabled: true
+
+# Static instructions prepended/appended to /v1/chat/completions requests
+static_instructions:
+  - "Respond concisely and accurately."
+  # - ./prompts/system_rules.md
+
+# Optional pre-turn HTTP/subprocess hooks
+# pre_turn_hooks:
+#   - type: http
+#     url: http://127.0.0.1:9001/pre-turn
+#     timeout_ms: 2000
+#     fail_closed: false
+
+# Optional tool-call validation hooks
+# on_tool_calls:
+#   - type: subprocess
+#     command: ["python3", "./hooks/validate_tools.py"]
+#     timeout_ms: 3000
+#     fail_closed: true
+
+# Optional post-turn telemetry hooks
+# post_turn_hooks:
+#   - type: http
+#     url: http://127.0.0.1:9001/telemetry
+#     timeout_ms: 1000
