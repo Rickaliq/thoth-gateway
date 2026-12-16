@@ -125,6 +125,21 @@ class DynamicControlPlaneProvider:
                 }
         return record
 
+    def _infer_fallback_hardware_id(self, model_id: str) -> str | None:
+        canonical = self._fallback_aliases.get(model_id, model_id)
+        entry = self._fallback_by_id.get(canonical)
+        if entry is None:
+            return None
+        cmd = [str(x) for x in (entry.cmd or [])]
+        for i, tok in enumerate(cmd):
+            if tok in ("--device", "-dev") and i + 1 < len(cmd):
+                dev = cmd[i + 1].strip().upper()
+                if dev.startswith("CUDA"):
+                    return "gtx1070"
+                if dev.startswith("VULKAN"):
+                    return "rx6800"
+        return None
+
     def resolve_model_payload(self, model_id: str) -> dict[str, Any] | None:
         now = time.monotonic()
         with self._lock:
@@ -132,7 +147,10 @@ class DynamicControlPlaneProvider:
             if cached and (now - cached[0]) < self.cache_ttl_s:
                 return dict(cached[1])
 
-        url = f"{self.resolver_url}/api/launch-spec/{quote(model_id, safe='')}"
+        hw_id = self._infer_fallback_hardware_id(model_id)
+        if not hw_id:
+            return None
+        url = f"{self.resolver_url}/api/launch-spec/{quote(model_id, safe='')}?hardware_id={quote(hw_id, safe='')}"
         try:
             status, payload = self._http_get(url)
         except ConnectionError:

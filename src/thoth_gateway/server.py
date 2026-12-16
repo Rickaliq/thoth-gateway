@@ -204,11 +204,28 @@ def create_gateway_app(
                 {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
                 status_code=400,
             )
+        hw_id = str(body.get("hardware_id") or launch_spec.get("hardware_id") or "").strip()
+        if not hw_id or hw_id.lower() == "auto":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Explicit hardware_id is required in launch_spec or request body.",
+                    "code": "missing_hardware_id",
+                },
+                status_code=422,
+            )
+        warnings: list[str] = []
+        if not (body.get("sampling_defaults") or launch_spec.get("sampling_defaults")):
+            warnings.append("No sampling_defaults provided; engine/request defaults will apply.")
+        if not (body.get("thinking_defaults") or launch_spec.get("thinking_defaults")):
+            warnings.append("No thinking_defaults provided; model default thinking behavior will apply.")
         return JSONResponse(
             {
                 "ok": True,
                 "model_id": model_id,
+                "hardware_id": hw_id,
                 "config_sha256": str(body.get("config_sha256") or "").strip(),
+                "warnings": warnings,
             },
             status_code=200,
         )
@@ -238,9 +255,24 @@ def create_gateway_app(
                 {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
                 status_code=400,
             )
+        hw_id = str(body.get("hardware_id") or launch_spec.get("hardware_id") or "").strip()
+        if not hw_id or hw_id.lower() == "auto":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Explicit hardware_id is required in launch_spec or request body.",
+                    "code": "missing_hardware_id",
+                },
+                status_code=422,
+            )
         config_sha256 = str(body.get("config_sha256") or "").strip()
         sampling_defaults = body.get("sampling_defaults") or launch_spec.get("sampling_defaults") or {}
         thinking_defaults = body.get("thinking_defaults") or launch_spec.get("thinking_defaults") or {}
+        warnings: list[str] = []
+        if not sampling_defaults:
+            warnings.append("No sampling_defaults provided; engine/request defaults will apply.")
+        if not thinking_defaults:
+            warnings.append("No thinking_defaults provided; model default thinking behavior will apply.")
         try:
             gen, reloaded = await proc_registry.ensure_spec(
                 model_id,
@@ -263,8 +295,10 @@ def create_gateway_app(
             {
                 "ok": True,
                 "model_id": model_id,
+                "hardware_id": hw_id,
                 "config_sha256": config_sha256,
                 "reloaded": reloaded,
+                "warnings": warnings,
             },
             status_code=200,
         )

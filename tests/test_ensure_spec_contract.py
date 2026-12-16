@@ -33,9 +33,11 @@ def test_validate_spec_and_ensure_spec_reject_malformed_payloads() -> None:
 
     valid_payload = {
         "model_id": "m1",
+        "hardware_id": "rx6800",
         "config_sha256": "abc123",
         "launch_spec": {
             "model_id": "m1",
+            "hardware_id": "rx6800",
             "executable": "/usr/bin/llama-server",
             "argv": ["-m", "/models/m1.gguf"],
         },

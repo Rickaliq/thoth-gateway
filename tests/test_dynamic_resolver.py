@@ -126,3 +126,51 @@ def test_server_role_endpoints():
     r_inv = client.post("/api/admin/invalidate-cache")
     assert r_inv.status_code == 200
     assert r_inv.json()["dynamic_resolver_enabled"] is True
+
+
+def test_validate_spec_requires_explicit_hardware_id_and_warns_defaults():
+    app = create_gateway_app()
+    client = TestClient(app)
+
+    r_missing = client.post(
+        "/api/admin/validate-spec",
+        json={
+            "model_id": "test-model",
+            "launch_spec": {
+                "executable": "/usr/local/bin/llama-server",
+                "argv": ["--port", {"runtime": "port"}],
+            },
+        },
+    )
+    assert r_missing.status_code == 422
+    assert r_missing.json()["code"] == "missing_hardware_id"
+
+    r_auto = client.post(
+        "/api/admin/validate-spec",
+        json={
+            "model_id": "test-model",
+            "hardware_id": "auto",
+            "launch_spec": {
+                "executable": "/usr/local/bin/llama-server",
+                "argv": ["--port", {"runtime": "port"}],
+            },
+        },
+    )
+    assert r_auto.status_code == 422
+    assert r_auto.json()["code"] == "missing_hardware_id"
+
+    r_ok = client.post(
+        "/api/admin/validate-spec",
+        json={
+            "model_id": "test-model",
+            "launch_spec": {
+                "hardware_id": "gtx1070",
+                "executable": "/usr/local/bin/llama-server",
+                "argv": ["--port", {"runtime": "port"}],
+            },
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["hardware_id"] == "gtx1070"
+    assert len(r_ok.json()["warnings"]) == 2
+
