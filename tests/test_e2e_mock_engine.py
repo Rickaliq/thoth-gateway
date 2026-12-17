@@ -295,6 +295,30 @@ async def test_model_lifecycle_summary_load_unload_and_filter_bypass(tmp_path: P
             assert chat_raw.status_code == 200
             assert chat_raw.headers.get("x-thoth-layers-active") == "none"
             assert chat_raw.headers.get("x-thoth-layer-preset") == "benchmark_raw"
+
+            # Missing model routes to the single loaded model (mock-a)
+            chat_omitted = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert chat_omitted.status_code == 200
+            assert chat_omitted.json()["model"] == "mock-a"
+
+            # Unknown model still returns 404
+            chat_unknown = await client.post(
+                "/v1/chat/completions",
+                json={"model": "nonexistent-model", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert chat_unknown.status_code == 404
+
+            # Missing model when 0 models are loaded returns 400 Bad Request
+            await client.post("/api/models/mock-a/unload")
+            chat_no_loaded = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert chat_no_loaded.status_code == 400
+            assert chat_no_loaded.json()["error"]["code"] == "missing_model"
     finally:
         if hasattr(registry, "stop_all"):
             await registry.stop_all()

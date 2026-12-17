@@ -672,25 +672,46 @@ class StudioDataPlane:
             if self.resolve_in_executor
             else self.resolve_model(requested)
         )
-        if resolved is None:
-            spec_override = (
-                self.registry.get_spec_override(requested)
-                if hasattr(self.registry, "get_spec_override")
-                else None
-            )
-            if isinstance(spec_override, dict) or self.registry.active(requested) is not None:
-                ls = (spec_override or {}).get("launch_spec") or {}
-                resolved = ResolvedModel(
-                    model_id=requested,
-                    routing_revision=str((spec_override or {}).get("config_sha256") or "override"),
-                    engine_id=str(ls.get("engine_id") or "llama_cpp"),
+        if resolved is None and not requested:
+            running = {
+                str(item.get("model") or "")
+                for item in self.registry.snapshot()
+                if item.get("state") not in ("failed", "stopped")
+            }
+            running.discard("")
+            if len(running) == 1:
+                single_model = next(iter(running))
+                resolved = (
+                    await asyncio.to_thread(self.resolve_model, single_model)
+                    if self.resolve_in_executor
+                    else self.resolve_model(single_model)
                 )
+                if resolved is None:
+                    resolved = self._resolve_override_or_active(single_model)
+        if resolved is None and requested:
+            resolved = self._resolve_override_or_active(requested)
         if resolved is None:
+            if not requested:
+                trace["error"] = "missing_model"
+                await _json_response(
+                    send,
+                    400,
+                    {
+                        "error": {
+                            "message": "Missing required parameter: 'model'",
+                            "type": "invalid_request_error",
+                            "param": "model",
+                            "code": "missing_model",
+                        }
+                    },
+                    origin=origin,
+                )
+                return
             trace["error"] = "unknown_model"
             await _json_response(
                 send,
                 404,
-                {"error": f"unknown model: {requested or '<unspecified>'}"},
+                {"error": f"unknown model: {requested}"},
                 origin=origin,
             )
             return
@@ -1611,6 +1632,22 @@ class StudioDataPlane:
             return True
         return False
 
+    def _resolve_override_or_active(self, model_id: str) -> Optional[ResolvedModel]:
+        """Resolve a model from spec overrides or active registry state."""
+        spec_override = (
+            self.registry.get_spec_override(model_id)
+            if hasattr(self.registry, "get_spec_override")
+            else None
+        )
+        if isinstance(spec_override, dict) or self.registry.active(model_id) is not None:
+            ls = (spec_override or {}).get("launch_spec") or {}
+            return ResolvedModel(
+                model_id=model_id,
+                routing_revision=str((spec_override or {}).get("config_sha256") or "override"),
+                engine_id=str(ls.get("engine_id") or "llama_cpp"),
+            )
+        return None
+
     async def _compat_model(self, scope: dict[str, Any]) -> tuple[Optional[dict], list[dict]]:
         """Select the model a model-less discovery route describes.
 
@@ -2078,6 +2115,8 @@ def _prepare_body(
         )
     if resolved.use_model_name and payload.get("model") != resolved.use_model_name:
         payload["model"] = resolved.use_model_name
+    elif not payload.get("model"):
+        payload["model"] = resolved.model_id
     return json.dumps(payload, separators=(",", ":")).encode()
 
 

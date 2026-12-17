@@ -536,10 +536,33 @@ def create_gateway_app(
     # Register request tracking last so it is outermost around _TurnHookMiddleware.
     app.add_middleware(_TrackRequestsMiddleware)
 
-    if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans"):
+    if proc_registry is not None and (
+        hasattr(proc_registry, "reconcile_orphans")
+        or getattr(proc_registry, "_always_resident_models", None)
+    ):
         @app.on_event("startup")
         async def _reconcile_orphans_on_startup() -> None:
-            proc_registry.reconcile_orphans()
+            if hasattr(proc_registry, "reconcile_orphans"):
+                proc_registry.reconcile_orphans()
+            resident = sorted(getattr(proc_registry, "_always_resident_models", set()) or ())
+            if resident and hasattr(proc_registry, "acquire"):
+                import asyncio
+                import logging
+
+                _log = logging.getLogger(__name__)
+
+                async def _prewarm_always_resident() -> None:
+                    for model_id in resident:
+                        try:
+                            gen = await proc_registry.acquire(model_id)
+                            if hasattr(proc_registry, "release"):
+                                proc_registry.release(gen)
+                        except Exception as exc:
+                            # Fail-safe: VRAM/envelope denial (e.g. BUSY_GAMING) or load error
+                            # must not block or crash gateway startup.
+                            _log.warning("always_resident pre-warm skipped for %s: %s", model_id, exc)
+
+                asyncio.create_task(_prewarm_always_resident())
 
     if proc_registry is not None and (
         hasattr(proc_registry, "close")
