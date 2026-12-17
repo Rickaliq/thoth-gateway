@@ -5,6 +5,20 @@ All notable changes to `thoth-gateway` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-16
+
+### Added
+- **Always-Resident Pinning & Startup Pre-Warm**: Added `always_resident` model pinning (`cb3110e`) and fail-safe startup pre-warming in `server.py` (`2ec74d2`) so pinned models load at boot without crashing if VRAM admission denies.
+- **Realtime WebSocket Proxy**: Added `/v1/realtime` WebSocket proxy in `dataplane.py` (`cb3110e`).
+- **Bearer Auth & Standalone CLI Subcommands**: Wired bearer token authentication, standalone CLI subcommands, and generic templates (`56e7ad2`).
+- **LoRA Path Resolver**: Added LoRA path resolution and updated `thoth.yaml` for staged models (`71b1380`).
+- **Omitted-Model Routing**: Added single-running-model fallback when `model` is omitted on dataplane requests, returning `400 missing_model` when no single running model is active (`2ec74d2`).
+- **Architecture & Boundary Evidence Docs**: Added `docs/ARCHITECTURE.md` and `docs/evidence/boundary-gate-receipts.md` (`2ec74d2`).
+
+### Changed
+- **One-Way `0-inference -> 0-thoth` Boundary & `VramAdmission`**: Refactored boundary enforcement and `VramAdmission` envelopes (`9737824`, tagged `inference-boundary-v1`).
+- **Explicit `hardware_id` Validation**: Required explicit `hardware_id` on spec validation/ensure endpoints and surfaced default warnings (`eb3d476`).
+
 ## [0.6.2] - 2026-12-13
 
 ### Fixed
