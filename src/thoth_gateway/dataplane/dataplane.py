@@ -1228,7 +1228,7 @@ class StudioDataPlane:
             path == "/api/models/unload"
             or path == "/unload"
             or path.startswith("/api/models/unload/")
-            or (path.startswith("/api/models/") and path.endswith("/unload"))
+            or (path.startswith("/api/models/") and (path.endswith("/unload") or path.endswith("/stop")))
             or path == "/api/events"
             or path == "/api/events/logs"
             or (path.startswith("/api/models/") and path.endswith("/logs"))
@@ -1424,15 +1424,50 @@ class StudioDataPlane:
                 origin=origin,
             )
             return True
+        if path == "/api/runtime/hud" and method == "GET":
+            active_models = []
+            for row in visible_running():
+                mid = str(row.get("model") or "")
+                gpu_target = (
+                    self.registry.get_active_gpu_target(mid)
+                    if hasattr(self.registry, "get_active_gpu_target")
+                    else None
+                )
+                active_models.append(
+                    {
+                        "model_id": mid,
+                        "id": mid,
+                        "state": row.get("state"),
+                        "ready": bool(row.get("ready")),
+                        "pid": row.get("pid"),
+                        "port": row.get("port"),
+                        "device": gpu_target or "auto",
+                        "gpu_devices": [gpu_target] if gpu_target else [],
+                        "engine": row.get("engine") or "llama_cpp",
+                    }
+                )
+            await _json_response(
+                send,
+                200,
+                {
+                    "ok": True,
+                    "thoth_online": True,
+                    "active_models": active_models,
+                    "vram": {"devices": []},
+                },
+                origin=origin,
+            )
+            return True
         if path.startswith("/api/models/load/"):
             if method != "POST":
                 return False
             model = unquote(path[len("/api/models/load/") :]).strip("/")
             return await self._handle_model_load(send, receive, model, origin)
-        if path.startswith("/api/models/") and path.endswith("/load"):
+        if path.startswith("/api/models/") and (path.endswith("/load") or path.endswith("/start")):
             if method != "POST":
                 return False
-            model = unquote(path[len("/api/models/") : -len("/load")]).strip("/")
+            suffix = "/load" if path.endswith("/load") else "/start"
+            model = unquote(path[len("/api/models/") : -len(suffix)]).strip("/")
             if not model:
                 return False
             return await self._handle_model_load(send, receive, model, origin)
@@ -1451,10 +1486,11 @@ class StudioDataPlane:
             else:
                 await _json_response(send, 200, {"model": target, "stopped": True}, origin=origin)
             return True
-        if path.startswith("/api/models/") and path.endswith("/unload"):
+        if path.startswith("/api/models/") and (path.endswith("/unload") or path.endswith("/stop")):
             if method != "POST":
                 return False
-            model = unquote(path[len("/api/models/") : -len("/unload")]).strip("/")
+            suffix = "/unload" if path.endswith("/unload") else "/stop"
+            model = unquote(path[len("/api/models/") : -len(suffix)]).strip("/")
             if not model:
                 return False
             resolved = self.resolve_model(model)
@@ -1496,6 +1532,33 @@ class StudioDataPlane:
             await _json_response(send, 413, {"error": str(exc)}, origin=origin)
             return True
         keep_alive = payload.get("keep_alive")
+        target_gpu_raw = payload.get("target_gpu") or payload.get("gpu") or payload.get("device")
+        target_gpu = None
+        if target_gpu_raw is not None and hasattr(self.registry, "set_gpu_override"):
+            from thoth_gateway.dataplane.registry import _normalize_target_gpu
+
+            norm_gpu = _normalize_target_gpu(str(target_gpu_raw))
+            if norm_gpu is None:
+                await _json_response(
+                    send,
+                    400,
+                    {"ok": False, "error": f"unsupported target_gpu '{target_gpu_raw}'"},
+                    origin=origin,
+                )
+                return True
+            target_gpu = None if norm_gpu == "auto" else norm_gpu
+            self.registry.set_gpu_override(resolved.model_id, target_gpu)
+            current_gpu = (
+                self.registry.get_active_gpu_target(resolved.model_id)
+                if hasattr(self.registry, "get_active_gpu_target")
+                else None
+            )
+            if (
+                target_gpu is not None
+                and self.registry.active(resolved.model_id) is not None
+                and current_gpu != target_gpu
+            ):
+                await self.registry.stop(resolved.model_id)
         ttl_override: int | None = None
         if keep_alive is not None:
             if str(keep_alive).strip().lower() in ("-1", "never", "forever", "inf"):
@@ -1513,9 +1576,10 @@ class StudioDataPlane:
         try:
             generation = await self.registry.acquire(resolved.model_id)
         except Exception as exc:
+            status = 422 if "exceeds" in str(exc) and "VRAM limit" in str(exc) else 502
             await _json_response(
                 send,
-                502,
+                status,
                 {"ok": False, "error": f"failed to load model '{resolved.model_id}': {exc}"},
                 origin=origin,
             )
@@ -1527,6 +1591,11 @@ class StudioDataPlane:
             ttl = getattr(generation, "ttl_seconds", None)
         finally:
             self.registry.release(generation)
+        active_gpu = (
+            self.registry.get_active_gpu_target(resolved.model_id)
+            if hasattr(self.registry, "get_active_gpu_target")
+            else target_gpu
+        )
         await _json_response(
             send,
             200,
@@ -1534,6 +1603,7 @@ class StudioDataPlane:
                 "ok": True,
                 "model": resolved.model_id,
                 "loaded": True,
+                "target_gpu": active_gpu or "auto",
                 "ttl_seconds": ttl,
                 "pid": pid,
             },

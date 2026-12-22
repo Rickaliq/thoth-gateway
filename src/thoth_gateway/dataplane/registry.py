@@ -26,7 +26,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 import httpx
 
 from logging import getLogger as get_logger
-from thoth_gateway.runtime.launch_spec import LaunchSpec
+from thoth_gateway.runtime.launch_spec import EnvSpec, LaunchSpec
 from thoth_gateway.dataplane.ring import EventRing
 from thoth_gateway.dataplane.state_lease import StateLeaseStore, read_proc_start_ticks
 
@@ -82,6 +82,84 @@ class RegistryError(RuntimeError):
             "queue_timeout" if status == 429 else "engine_unavailable"
         )
         return status, dict(payload), str(trace_code).lower()
+
+
+_GPU_ICD_BY_TARGET: dict[str, str] = {
+    "rx6800": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+    "gtx1070": "/usr/share/vulkan/icd.d/nvidia_icd.json",
+}
+_GPU_VRAM_LIMIT_BYTES: dict[str, int] = {
+    "gtx1070": int(7.8 * 1024**3),
+    "rx6800": int(15.6 * 1024**3),
+}
+
+
+def _normalize_target_gpu(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+    if not val or val == "auto":
+        return "auto"
+    if any(tok in val for tok in ("rx6800", "6800", "amd", "radeon", "card0", "card1")):
+        return "rx6800"
+    if any(tok in val for tok in ("gtx1070", "1070", "nvidia", "cuda", "geforce")):
+        return "gtx1070"
+    if val in ("both", "cpu"):
+        return val
+    return None
+
+
+def _infer_gpu_target_from_spec(spec: LaunchSpec) -> Optional[str]:
+    env_set = spec.env.set if spec.env and isinstance(spec.env.set, dict) else {}
+    vk_icd = str(env_set.get("VK_ICD_FILENAMES") or "").lower()
+    if "radeon_icd" in vk_icd:
+        return "rx6800"
+    if "nvidia_icd" in vk_icd:
+        return "gtx1070"
+    return None
+
+
+def _model_weight_bytes_from_argv(argv: list[Any]) -> Optional[int]:
+    for idx, item in enumerate(argv):
+        if str(item) in ("-m", "--model") and idx + 1 < len(argv):
+            candidate = str(argv[idx + 1])
+            if candidate and os.path.isfile(candidate):
+                try:
+                    return os.path.getsize(candidate)
+                except OSError:
+                    return None
+    return None
+
+
+def _apply_gpu_target_to_spec(spec: LaunchSpec, target_gpu: str) -> None:
+    icd = _GPU_ICD_BY_TARGET.get(target_gpu)
+    if not icd:
+        return
+    weight_bytes = _model_weight_bytes_from_argv(spec.argv)
+    limit = _GPU_VRAM_LIMIT_BYTES.get(target_gpu)
+    if weight_bytes is not None and limit is not None and weight_bytes > limit:
+        raise RegistryError(
+            f"model '{spec.model_id}' ({weight_bytes / (1024**3):.2f} GiB weights) "
+            f"exceeds {target_gpu} VRAM limit ({limit / (1024**3):.1f} GiB)"
+        )
+    if spec.env is None:
+        spec.env = EnvSpec()
+    spec.env.set["VK_ICD_FILENAMES"] = icd
+    spec.env.set["CUDA_VISIBLE_DEVICES"] = ""
+    if "VK_ICD_FILENAMES" in spec.env.unset:
+        spec.env.unset.remove("VK_ICD_FILENAMES")
+    if "CUDA_VISIBLE_DEVICES" in spec.env.unset:
+        spec.env.unset.remove("CUDA_VISIBLE_DEVICES")
+    argv = list(spec.argv)
+    replaced = False
+    for idx, item in enumerate(argv):
+        if str(item) == "--device" and idx + 1 < len(argv):
+            argv[idx + 1] = "Vulkan0"
+            replaced = True
+            break
+    if not replaced:
+        argv.extend(["--device", "Vulkan0"])
+    spec.argv = argv
 
 
 # Captured payloads are deliberately memory-only: they are never written to the
@@ -268,6 +346,8 @@ class ProcessRegistry:
         self._background: set[asyncio.Task[None]] = set()
         self._observer: Optional[Callable[[LaunchSpec, str, int], None]] = None
         self._spec_overrides: dict[str, dict[str, Any]] = {}
+        self._gpu_overrides: dict[str, str] = {}
+        self._active_gpu_targets: dict[str, str] = {}
         self._always_resident_models: set[str] = set(always_resident_models or ())
         # VRAM admission runs after the LaunchSpec is known and before any
         # process is spawned. It is optional so CPU-only and test registries are
@@ -309,6 +389,20 @@ class ProcessRegistry:
 
     def clear_spec_override(self, model_id: str) -> None:
         self._spec_overrides.pop(model_id, None)
+
+    def set_gpu_override(self, model_id: str, target_gpu: Optional[str]) -> Optional[str]:
+        norm = _normalize_target_gpu(target_gpu)
+        if norm in (None, "", "auto"):
+            self._gpu_overrides.pop(model_id, None)
+            return None
+        self._gpu_overrides[model_id] = norm
+        return norm
+
+    def get_gpu_override(self, model_id: str) -> Optional[str]:
+        return self._gpu_overrides.get(model_id)
+
+    def get_active_gpu_target(self, model_id: str) -> Optional[str]:
+        return self._active_gpu_targets.get(model_id)
 
     async def ensure_spec(
         self,
@@ -725,6 +819,9 @@ class ProcessRegistry:
                 artifact_dir = None
             else:
                 spec, revision, artifact_dir = await self._launch_factory(model_id)
+            target_gpu = self._gpu_overrides.get(model_id)
+            if target_gpu:
+                _apply_gpu_target_to_spec(spec, target_gpu)
             self._ensure_capacity(model_id)
             admission_token = await self._admit_launch(spec)
             try:
@@ -738,6 +835,11 @@ class ProcessRegistry:
                 raise
             old = self._active.get(model_id)
             self._active[model_id] = replacement
+            inferred_target = _infer_gpu_target_from_spec(spec)
+            if inferred_target:
+                self._active_gpu_targets[model_id] = inferred_target
+            else:
+                self._active_gpu_targets.pop(model_id, None)
             self._failed.pop(model_id, None)
             if old:
                 old.draining = True

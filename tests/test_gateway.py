@@ -87,3 +87,45 @@ def test_cli_init_validate_doctor_and_keys(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("THOTH_DATA_DIR", str(tmp_path / "data"))
     assert main(["keys", "create", "--name", "cli-test"]) == 0
     assert main(["keys", "list"]) == 0
+
+
+def test_registry_error_response_and_runtime_hud(tmp_path: Path) -> None:
+    from thoth_gateway.dataplane.dataplane import StudioDataPlane
+    from thoth_gateway.dataplane.registry import (
+        ProcessRegistry,
+        RegistryError,
+        _normalize_target_gpu,
+    )
+
+    status, payload, code = RegistryError.response(RegistryError("boom"))
+    assert status == 502
+    assert payload == {"error": "boom"}
+    assert code == "engine_unavailable"
+
+    q_status, _, q_code = RegistryError.response(RegistryError("model request queue timed out"))
+    assert q_status == 429
+    assert q_code == "queue_timeout"
+
+    assert _normalize_target_gpu("RX 6800") == "rx6800"
+    assert _normalize_target_gpu("GTX-1070") == "gtx1070"
+    assert _normalize_target_gpu("auto") == "auto"
+    assert _normalize_target_gpu("bogus") is None
+
+    async def _no_launch(model_id: str):
+        raise RuntimeError(f"no launch for {model_id}")
+
+    registry = ProcessRegistry(launch_factory=_no_launch)
+    dataplane = StudioDataPlane(
+        registry=registry,
+        resolve_model=lambda m: None,
+        catalog=lambda: [],
+    )
+    keys = KeyStore(tmp_path / "keys.json")
+    app = create_gateway_app(key_store=keys, dataplane=dataplane)
+    client = TestClient(app)
+    hud = client.get("/api/runtime/hud")
+    assert hud.status_code == 200
+    body = hud.json()
+    assert body["ok"] is True
+    assert body["thoth_online"] is True
+    assert isinstance(body["active_models"], list)
