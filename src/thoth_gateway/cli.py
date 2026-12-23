@@ -113,6 +113,15 @@ async def _serve_async(
         raise SystemExit(
             "--legacy-proxy-port is retired; 0-thoth serves solely on --port (default 18380)."
         )
+    import logging
+
+    _pkg_logger = logging.getLogger("thoth_gateway")
+    _pkg_logger.setLevel(logging.INFO)
+    if not _pkg_logger.handlers and not logging.getLogger().handlers:
+        _handler = logging.StreamHandler(sys.stderr)
+        _handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        _pkg_logger.addHandler(_handler)
+
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
     ]
