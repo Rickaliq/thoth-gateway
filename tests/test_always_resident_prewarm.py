@@ -1,8 +1,7 @@
-"""Tests for always_resident startup pre-warm in thoth_gateway.server."""
+"""Contract tests ensuring 0-thoth never auto-spawns models on boot."""
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -16,9 +15,10 @@ class _FakeRegistry:
         self._fail_error = fail_error
         self.acquired: list[str] = []
         self.released: list[object] = []
+        self.reconciled = False
 
     def reconcile_orphans(self) -> None:
-        return None
+        self.reconciled = True
 
     async def acquire(self, model_id: str):
         self.acquired.append(model_id)
@@ -30,13 +30,14 @@ class _FakeRegistry:
         self.released.append(gen)
 
 
-def test_startup_prewarms_always_resident_models() -> None:
-    reg = _FakeRegistry({"omni-router"})
+def test_startup_never_autospawns_always_resident_models() -> None:
+    reg = _FakeRegistry({"omni-router", "vl-2b"})
     app = create_gateway_app(registry=reg)
     with TestClient(app):
         pass
-    assert reg.acquired == ["omni-router"]
-    assert len(reg.released) == 1
+    assert reg.reconciled is True
+    assert reg.acquired == []
+    assert reg.released == []
 
 
 def test_startup_skips_non_resident_models() -> None:
@@ -44,15 +45,18 @@ def test_startup_skips_non_resident_models() -> None:
     app = create_gateway_app(registry=reg)
     with TestClient(app):
         pass
+    assert reg.reconciled is True
     assert reg.acquired == []
     assert reg.released == []
 
 
-def test_startup_prewarm_vram_denial_does_not_crash() -> None:
-    reg = _FakeRegistry({"omni-router"}, fail_error=RuntimeError("BUSY_GAMING: insufficient VRAM headroom"))
+def test_health_exposes_git_sha_and_started_at() -> None:
+    reg = _FakeRegistry(set())
     app = create_gateway_app(registry=reg)
     with TestClient(app) as client:
-        resp = client.get("/healthz")
-        assert resp.status_code in (200, 404)
-    assert reg.acquired == ["omni-router"]
-    assert reg.released == []
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert isinstance(body.get("git_sha"), str) and body["git_sha"]
+        assert isinstance(body.get("started_at"), str) and body["started_at"].endswith("Z")

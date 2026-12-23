@@ -1,6 +1,7 @@
 """Unified single-port FastAPI + ASGI gateway server for thoth-gateway."""
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -102,12 +103,34 @@ def create_gateway_app(
                 LAST_RESOLVED_PROVENANCE.reset(token)
                 metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
 
+    def _detect_git_sha() -> str:
+        import subprocess
+        from pathlib import Path
+        repo_root = Path(__file__).resolve().parents[2]
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        except Exception:
+            pass
+        return "unknown"
+
+    _gateway_git_sha = _detect_git_sha()
+    _gateway_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "gateway": "thoth-gateway",
             "version": __version__,
+            "git_sha": _gateway_git_sha,
+            "started_at": _gateway_started_at,
         }
 
     @app.get("/api/keys")
@@ -536,33 +559,13 @@ def create_gateway_app(
     # Register request tracking last so it is outermost around _TurnHookMiddleware.
     app.add_middleware(_TrackRequestsMiddleware)
 
-    if proc_registry is not None and (
-        hasattr(proc_registry, "reconcile_orphans")
-        or getattr(proc_registry, "_always_resident_models", None)
-    ):
+    if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans"):
         @app.on_event("startup")
         async def _reconcile_orphans_on_startup() -> None:
-            if hasattr(proc_registry, "reconcile_orphans"):
-                proc_registry.reconcile_orphans()
-            resident = sorted(getattr(proc_registry, "_always_resident_models", set()) or ())
-            if resident and hasattr(proc_registry, "acquire"):
-                import asyncio
-                import logging
-
-                _log = logging.getLogger(__name__)
-
-                async def _prewarm_always_resident() -> None:
-                    for model_id in resident:
-                        try:
-                            gen = await proc_registry.acquire(model_id)
-                            if hasattr(proc_registry, "release"):
-                                proc_registry.release(gen)
-                        except Exception as exc:
-                            # Fail-safe: VRAM/envelope denial (e.g. BUSY_GAMING) or load error
-                            # must not block or crash gateway startup.
-                            _log.warning("always_resident pre-warm skipped for %s: %s", model_id, exc)
-
-                asyncio.create_task(_prewarm_always_resident())
+            # Strict contract: NEVER auto-spawn models on gateway boot.
+            # always_resident only exempts a model from idle TTL eviction
+            # after an explicit load request.
+            proc_registry.reconcile_orphans()
 
     if proc_registry is not None and (
         hasattr(proc_registry, "close")

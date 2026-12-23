@@ -283,6 +283,7 @@ class Generation:
     lease_expires_at: Optional[float] = None
     lease_owner: Optional[str] = None
     always_resident: bool = False
+    health_path: Optional[str] = None
     _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
     _terminated: bool = False
     _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -929,6 +930,16 @@ class ProcessRegistry:
         env.update({key: str(value) for key, value in spec.env.set.items()})
         for key in spec.env.unset:
             env.pop(key, None)
+        if spec.env.set:
+            import logging as _logging
+            _logging.getLogger(__name__).info(
+                "spawning model=%s engine=%s env_gpu={VK_ICD_FILENAMES=%r, CUDA_VISIBLE_DEVICES=%r, HIP_VISIBLE_DEVICES=%r}",
+                spec.model_id,
+                spec.engine_id,
+                env.get("VK_ICD_FILENAMES"),
+                env.get("CUDA_VISIBLE_DEVICES"),
+                env.get("HIP_VISIBLE_DEVICES"),
+            )
         process = subprocess.Popen(
             [spec.executable, *argv],
             cwd=spec.cwd or None,
@@ -959,6 +970,7 @@ class ProcessRegistry:
             engine_install_id=getattr(spec, "engine_install_id", "") or "",
             admission_token=admission_token,
             always_resident=is_resident,
+            health_path=getattr(spec, "health_path", None) or None,
         )
         # A restarted build may expose a different optional counting route than
         # the previous process under the same nominal revision. Re-probe once.
@@ -1016,10 +1028,14 @@ class ProcessRegistry:
         # signal for any engine (WebUIs and redirects can answer long before
         # the model loads), so it is only used as a fallback for engine ids
         # explicitly known to lack /health entirely.
+        declarative_health_path = str(getattr(generation, "health_path", "") or "").strip()
+        if declarative_health_path and not declarative_health_path.startswith("/"):
+            declarative_health_path = "/" + declarative_health_path
         allow_models_fallback = (
             str(generation.engine_id or "").strip().lower() in ENGINES_WITHOUT_HEALTH_ROUTE
             or "koboldcpp" in str(getattr(generation, "engine_install_id", "") or "").lower()
         )
+        probe_path = declarative_health_path or ("/v1/models" if allow_models_fallback else "/health")
         deadline = time.monotonic() + self.readiness_timeout
         consecutive_missing = 0
         async with httpx.AsyncClient(timeout=1.0) as client:
@@ -1029,10 +1045,7 @@ class ProcessRegistry:
                     tail = "\n".join(generation.logs.values()[-20:])
                     raise RegistryError(f"engine exited with status {code}\n{tail}")
                 try:
-                    if allow_models_fallback:
-                        response = await client.get(generation.upstream + "/v1/models")
-                    else:
-                        response = await client.get(generation.upstream + "/health")
+                    response = await client.get(generation.upstream + probe_path)
                 except httpx.HTTPError:
                     consecutive_missing = 0
                     await asyncio.sleep(0.1)
