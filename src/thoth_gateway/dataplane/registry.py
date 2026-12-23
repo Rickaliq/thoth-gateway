@@ -1016,7 +1016,10 @@ class ProcessRegistry:
         # signal for any engine (WebUIs and redirects can answer long before
         # the model loads), so it is only used as a fallback for engine ids
         # explicitly known to lack /health entirely.
-        allow_root_fallback = generation.engine_id in ENGINES_WITHOUT_HEALTH_ROUTE
+        allow_models_fallback = (
+            str(generation.engine_id or "").strip().lower() in ENGINES_WITHOUT_HEALTH_ROUTE
+            or "koboldcpp" in str(getattr(generation, "engine_install_id", "") or "").lower()
+        )
         deadline = time.monotonic() + self.readiness_timeout
         consecutive_missing = 0
         async with httpx.AsyncClient(timeout=1.0) as client:
@@ -1026,22 +1029,23 @@ class ProcessRegistry:
                     tail = "\n".join(generation.logs.values()[-20:])
                     raise RegistryError(f"engine exited with status {code}\n{tail}")
                 try:
-                    response = await client.get(generation.upstream + "/health")
+                    if allow_models_fallback:
+                        response = await client.get(generation.upstream + "/v1/models")
+                    else:
+                        response = await client.get(generation.upstream + "/health")
                 except httpx.HTTPError:
                     consecutive_missing = 0
                     await asyncio.sleep(0.1)
                     continue
                 if 200 <= response.status_code < 300:
                     return
-                if allow_root_fallback and response.status_code == 404:
+                if allow_models_fallback and response.status_code == 404:
                     consecutive_missing += 1
-                    if consecutive_missing % 50 == 1:
+                    if consecutive_missing % 10 == 1:
                         try:
                             root = await client.get(generation.upstream + "/")
                         except httpx.HTTPError:
                             root = None
-                        # Strictly 2xx: a 3xx redirect answers before the
-                        # model has finished loading just as often as after.
                         if root is not None and root.status_code < 300:
                             return
                 else:
