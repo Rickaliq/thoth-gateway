@@ -233,7 +233,7 @@ def _capture_body_text(body: Any) -> tuple[Optional[str], bool]:
 # engine Studio ships (llama.cpp family, vllm, sglang, lmdeploy, audio.cpp)
 # serves /health that reports load completion, so this set is deliberately
 # empty; add an engine id only after verifying it has no health endpoint.
-ENGINES_WITHOUT_HEALTH_ROUTE: frozenset[str] = frozenset()
+ENGINES_WITHOUT_HEALTH_ROUTE: frozenset[str] = frozenset({"koboldcpp"})
 
 
 @dataclass
