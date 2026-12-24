@@ -1,6 +1,7 @@
 """Unified single-port FastAPI + ASGI gateway server for thoth-gateway."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Callable, Optional
 
@@ -10,11 +11,17 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from thoth_gateway import __version__
 from thoth_gateway.auth import KeyStore
 from thoth_gateway.dataplane.dataplane import StudioDataPlane
-from thoth_gateway.dataplane.registry import ProcessRegistry
+from thoth_gateway.dataplane.registry import ProcessRegistry, RegistryError
 from thoth_gateway.hooks import TurnHookPipeline
 from thoth_gateway.interceptor import register_hook_interceptor
 from thoth_gateway.layers import LAYER_NAMES, LayerController, LayerSettings
-from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLUTION_ERROR, LAST_RESOLVED_PROVENANCE
+from thoth_gateway.runtime.dynamic_resolver import (
+    LAST_RESOLUTION_ERROR,
+    LAST_RESOLVED_PROVENANCE,
+    parse_role_selector,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _default_layer_controller(hook_pipeline: Optional[TurnHookPipeline]) -> LayerController:
@@ -89,13 +96,21 @@ def create_gateway_app(
                     if prov:
                         raw_headers = list(message.get("headers") or [])
                         if prov.get("resolved_model"):
-                            raw_headers.append((b"x-thoth-resolved-model", prov["resolved_model"].encode("latin-1")))
+                            raw_headers.append(
+                                (b"x-thoth-resolved-model", str(prov["resolved_model"]).encode("latin-1", errors="replace"))
+                            )
                         if prov.get("role_id"):
-                            raw_headers.append((b"x-thoth-role", prov["role_id"].encode("latin-1")))
+                            raw_headers.append(
+                                (b"x-thoth-role", str(prov["role_id"]).encode("latin-1", errors="replace"))
+                            )
                         if prov.get("config_sha256"):
-                            raw_headers.append((b"x-thoth-config-hash", prov["config_sha256"].encode("latin-1")))
+                            raw_headers.append(
+                                (b"x-thoth-config-hash", str(prov["config_sha256"]).encode("latin-1", errors="replace"))
+                            )
                         if prov.get("resolution_source"):
-                            raw_headers.append((b"x-thoth-resolution-source", prov["resolution_source"].encode("latin-1")))
+                            raw_headers.append(
+                                (b"x-thoth-resolution-source", str(prov["resolution_source"]).encode("latin-1", errors="replace"))
+                            )
                         message["headers"] = raw_headers
                 await send(message)
 
@@ -119,8 +134,14 @@ def create_gateway_app(
             )
             if proc.returncode == 0:
                 return proc.stdout.strip()
-        except Exception:
-            pass
+            logger.debug(
+                "git rev-parse returned %s for %s: %s",
+                proc.returncode,
+                repo_root,
+                proc.stderr.strip(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Failed to detect gateway git SHA at %s: %s", repo_root, exc)
         return "unknown"
 
     _gateway_git_sha = _detect_git_sha()
@@ -197,11 +218,13 @@ def create_gateway_app(
         try:
             res = manifest_provider.reload()
         except FileNotFoundError as exc:
+            logger.warning("Manifest reload failed (file not found): %s", exc)
             return JSONResponse(
                 {"ok": False, "error": str(exc), "code": "manifest_not_found"},
                 status_code=503,
             )
         except Exception as exc:
+            logger.exception("Manifest reload failed")
             return JSONResponse(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "manifest_reload_failed"},
                 status_code=422,
@@ -210,7 +233,7 @@ def create_gateway_app(
         return JSONResponse(res, status_code=200)
 
     @app.post("/api/admin/invalidate-cache")
-    def invalidate_resolver_cache() -> dict[str, Any]:
+    def invalidate_resolver_cache() -> JSONResponse:
         payload: dict[str, Any] = {
             "ok": True,
             "roles_cleared": 0,
@@ -226,10 +249,21 @@ def create_gateway_app(
                 _sync_always_resident(set(reload_res.get("always_resident_models") or ()))
                 payload["manifest_reloaded"] = True
                 payload["model_count"] = reload_res.get("model_count", 0)
+            except FileNotFoundError as exc:
+                logger.warning("Manifest reload during invalidate-cache failed (file not found): %s", exc)
+                payload["ok"] = False
+                payload["manifest_reloaded"] = False
+                payload["manifest_error"] = str(exc)
+                payload["code"] = "manifest_not_found"
+                return JSONResponse(payload, status_code=503)
             except Exception as exc:
+                logger.exception("Manifest reload during invalidate-cache failed")
+                payload["ok"] = False
                 payload["manifest_reloaded"] = False
                 payload["manifest_error"] = f"{type(exc).__name__}: {exc}"
-        return payload
+                payload["code"] = "manifest_reload_failed"
+                return JSONResponse(payload, status_code=422)
+        return JSONResponse(payload, status_code=200)
 
     @app.post("/api/roles/{role_id}/ensure-loaded")
     async def ensure_role_loaded(role_id: str, hardware_id: str = "auto") -> JSONResponse:
@@ -254,7 +288,18 @@ def create_gateway_app(
                 prov = LAST_RESOLVED_PROVENANCE.get() or {}
                 target_model = resolved.model_id
                 if proc_registry is not None and target_model:
-                    gen = await proc_registry.acquire(target_model)
+                    try:
+                        gen = await proc_registry.acquire(target_model)
+                    except RegistryError as exc:
+                        err_status, err_payload, err_code = RegistryError.response(exc)
+                        logger.warning(
+                            "ensure-loaded failed for role=%s model=%s (%s): %s",
+                            role_id,
+                            target_model,
+                            err_code,
+                            exc,
+                        )
+                        return JSONResponse({"ok": False, "code": err_code, **err_payload}, status_code=err_status)
                     try:
                         pass
                     finally:
@@ -291,7 +336,18 @@ def create_gateway_app(
             )
         target_model = str(rec.get("studio_model_id") or rec.get("model_id") or "").strip()
         if proc_registry is not None and target_model:
-            gen = await proc_registry.acquire(target_model)
+            try:
+                gen = await proc_registry.acquire(target_model)
+            except RegistryError as exc:
+                err_status, err_payload, err_code = RegistryError.response(exc)
+                logger.warning(
+                    "ensure-loaded failed for role=%s model=%s (%s): %s",
+                    role_id,
+                    target_model,
+                    err_code,
+                    exc,
+                )
+                return JSONResponse({"ok": False, "code": err_code, **err_payload}, status_code=err_status)
             try:
                 pass
             finally:
@@ -312,7 +368,8 @@ def create_gateway_app(
     async def admin_validate_spec(request: Request) -> JSONResponse:
         try:
             body = await request.json()
-        except Exception:
+        except Exception as exc:
+            logger.debug("Invalid JSON body on /api/admin/validate-spec: %s", exc)
             return JSONResponse({"ok": False, "error": "Invalid JSON body", "code": "invalid_json"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "JSON body must be an object", "code": "invalid_json"}, status_code=400)
@@ -371,7 +428,13 @@ def create_gateway_app(
                 {"ok": False, "error": "ProcessRegistry is not configured.", "code": "registry_disabled"},
                 status_code=503,
             )
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception as exc:
+            logger.debug("Invalid JSON body on /api/admin/ensure-spec: %s", exc)
+            return JSONResponse({"ok": False, "error": "Invalid JSON body", "code": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "JSON body must be an object", "code": "invalid_json"}, status_code=400)
         launch_spec = body.get("launch_spec") if isinstance(body.get("launch_spec"), dict) else {}
         model_id = str(
             body.get("studio_model_id")
@@ -416,6 +479,7 @@ def create_gateway_app(
                 thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
             )
         except Exception as exc:
+            logger.exception("ensure_spec failed for model=%s", model_id)
             return JSONResponse(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
                 status_code=500,
@@ -451,7 +515,8 @@ def create_gateway_app(
     async def admin_set_workstation_envelope(request: Request) -> JSONResponse:
         try:
             body = await request.json()
-        except Exception:
+        except Exception as exc:
+            logger.debug("Invalid JSON body on /api/admin/workstation-envelope: %s", exc)
             return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
         if not isinstance(body, dict) or "envelope" not in body:
             return JSONResponse({"ok": False, "error": "missing_envelope"}, status_code=400)
@@ -545,7 +610,8 @@ def create_gateway_app(
     async def update_admin_layers(request: Request) -> JSONResponse:
         try:
             body = await request.json()
-        except Exception:
+        except Exception as exc:
+            logger.debug("Invalid JSON body on /api/admin/layers: %s", exc)
             return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
         if not isinstance(body, dict):
             return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
@@ -587,12 +653,23 @@ def create_gateway_app(
                         role_res = resolve_candidate("role:omni_sensory")
                         if role_res is not None and getattr(role_res, "model_id", None):
                             requested_model = str(role_res.model_id)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.exception("Failed to resolve default role:omni_sensory for /v1/realtime")
+                        await websocket.close(
+                            code=1011,
+                            reason=f"Role resolution failed: {exc}"[:120],
+                        )
+                        return
             if not requested_model:
+                res_err = LAST_RESOLUTION_ERROR.get() or {}
+                reason = str(
+                    res_err.get("error") or "No model specified and no omni/realtime model active"
+                )[:120]
+                if res_err:
+                    logger.warning("Closing /v1/realtime without model: %s", reason)
                 await websocket.close(
                     code=1008,
-                    reason="No model specified and no omni/realtime model active",
+                    reason=reason,
                 )
                 return
 
@@ -605,14 +682,29 @@ def create_gateway_app(
         if callable(resolve_fn):
             try:
                 resolved = resolve_fn(requested_model)
-                if resolved is not None and getattr(resolved, "model_id", None):
-                    resolved_id = str(resolved.model_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.exception("Failed to resolve model %r for /v1/realtime", requested_model)
+                await websocket.close(
+                    code=1011,
+                    reason=f"Model resolution failed: {exc}"[:120],
+                )
+                return
+            if resolved is not None and getattr(resolved, "model_id", None):
+                resolved_id = str(resolved.model_id)
+            else:
+                res_err = LAST_RESOLUTION_ERROR.get() or {}
+                if res_err or parse_role_selector(requested_model) is not None:
+                    reason = str(
+                        res_err.get("error") or f"No qualified model resolved for {requested_model!r}"
+                    )[:120]
+                    logger.warning("Closing /v1/realtime for unresolved selector %r: %s", requested_model, reason)
+                    await websocket.close(code=1008, reason=reason)
+                    return
 
         try:
             gen = await proc_registry.acquire(resolved_id)
         except Exception as exc:
+            logger.warning("Failed to acquire %s for /v1/realtime: %s", resolved_id, exc)
             await websocket.close(code=1011, reason=f"Model unavailable: {exc}"[:120])
             return
 
@@ -633,7 +725,7 @@ def create_gateway_app(
                             elif msg.get("bytes") is not None:
                                 await upstream_ws.send(msg["bytes"])
                     except WebSocketDisconnect:
-                        pass
+                        return
 
                 async def _upstream_to_client() -> None:
                     async for data in upstream_ws:
@@ -654,11 +746,12 @@ def create_gateway_app(
                     exc = task.exception()
                     if exc is not None and not isinstance(exc, (WebSocketDisconnect, websockets.ConnectionClosed)):
                         raise exc
-        except Exception:
+        except Exception as exc:
+            logger.warning("Realtime websocket proxy error for %s: %s", resolved_id, exc, exc_info=True)
             try:
                 await websocket.close(code=1011)
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logger.debug("Ignoring websocket close error for %s: %s", resolved_id, close_exc)
         finally:
             proc_registry.release(gen)
 
