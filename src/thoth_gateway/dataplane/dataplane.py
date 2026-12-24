@@ -689,7 +689,11 @@ class StudioDataPlane:
                 if resolved is None:
                     resolved = self._resolve_override_or_active(single_model)
         if resolved is None and requested:
-            resolved = self._resolve_override_or_active(requested)
+            from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLUTION_ERROR
+
+            res_err = LAST_RESOLUTION_ERROR.get()
+            if res_err is None:
+                resolved = self._resolve_override_or_active(requested)
         if resolved is None:
             if not requested:
                 trace["error"] = "missing_model"
@@ -702,6 +706,29 @@ class StudioDataPlane:
                             "type": "invalid_request_error",
                             "param": "model",
                             "code": "missing_model",
+                        }
+                    },
+                    origin=origin,
+                )
+                return
+            from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLUTION_ERROR
+
+            res_err = LAST_RESOLUTION_ERROR.get()
+            if res_err:
+                status_code = int(res_err.get("status_code") or 409)
+                err_code = str(res_err.get("code") or "role_resolution_failed")
+                err_msg = str(res_err.get("error") or f"Failed to resolve model: {requested}")
+                trace["error"] = err_code
+                await _json_response(
+                    send,
+                    status_code,
+                    {
+                        "error": {
+                            "message": err_msg,
+                            "type": "role_resolution_error",
+                            "code": err_code,
+                            "role_id": res_err.get("role_id"),
+                            "hardware_id": res_err.get("hardware_id"),
                         }
                     },
                     origin=origin,

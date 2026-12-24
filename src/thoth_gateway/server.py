@@ -14,7 +14,7 @@ from thoth_gateway.dataplane.registry import ProcessRegistry
 from thoth_gateway.hooks import TurnHookPipeline
 from thoth_gateway.interceptor import register_hook_interceptor
 from thoth_gateway.layers import LAYER_NAMES, LayerController, LayerSettings
-from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
+from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLUTION_ERROR, LAST_RESOLVED_PROVENANCE
 
 
 def _default_layer_controller(hook_pipeline: Optional[TurnHookPipeline]) -> LayerController:
@@ -37,6 +37,7 @@ def create_gateway_app(
     dataplane: Optional[StudioDataPlane] = None,
     key_store: Optional[KeyStore] = None,
     dynamic_provider: Any = None,
+    manifest_provider: Any = None,
     hook_pipeline: Optional[TurnHookPipeline] = None,
     layer_controller: Optional[LayerController] = None,
     extra_setup: Optional[Callable[[FastAPI], None]] = None,
@@ -80,6 +81,7 @@ def create_gateway_app(
             metrics_state["requests_total"] += 1
             metrics_state["requests_inflight"] += 1
             token = LAST_RESOLVED_PROVENANCE.set(None)
+            err_token = LAST_RESOLUTION_ERROR.set(None)
 
             async def _send_wrapper(message: dict[str, Any]) -> None:
                 if message.get("type") == "http.response.start":
@@ -100,6 +102,7 @@ def create_gateway_app(
             try:
                 await self.asgi_app(scope, receive, _send_wrapper)
             finally:
+                LAST_RESOLUTION_ERROR.reset(err_token)
                 LAST_RESOLVED_PROVENANCE.reset(token)
                 metrics_state["requests_inflight"] = max(0, metrics_state["requests_inflight"] - 1)
 
@@ -171,29 +174,120 @@ def create_gateway_app(
             "running": running,
         }
 
+    def _sync_always_resident(new_resident: set[str]) -> None:
+        if proc_registry is None or not hasattr(proc_registry, "set_always_resident"):
+            return
+        prev_resident = set(getattr(proc_registry, "_always_resident_models", set()) or ())
+        for mid in prev_resident - new_resident:
+            proc_registry.set_always_resident(mid, False)
+        for mid in new_resident:
+            proc_registry.set_always_resident(mid, True)
+
+    @app.post("/api/admin/reload-manifest")
+    def reload_manifest() -> JSONResponse:
+        if manifest_provider is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "No reloadable manifest is configured.",
+                    "code": "manifest_unavailable",
+                },
+                status_code=503,
+            )
+        try:
+            res = manifest_provider.reload()
+        except FileNotFoundError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc), "code": "manifest_not_found"},
+                status_code=503,
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "manifest_reload_failed"},
+                status_code=422,
+            )
+        _sync_always_resident(set(res.get("always_resident_models") or ()))
+        return JSONResponse(res, status_code=200)
+
     @app.post("/api/admin/invalidate-cache")
     def invalidate_resolver_cache() -> dict[str, Any]:
-        if dynamic_provider is None:
-            return {"ok": True, "roles_cleared": 0, "specs_cleared": 0, "dynamic_resolver_enabled": False}
-        res = dynamic_provider.invalidate_cache()
-        return {**res, "dynamic_resolver_enabled": True}
+        payload: dict[str, Any] = {
+            "ok": True,
+            "roles_cleared": 0,
+            "specs_cleared": 0,
+            "dynamic_resolver_enabled": dynamic_provider is not None,
+        }
+        if dynamic_provider is not None:
+            payload.update(dynamic_provider.invalidate_cache())
+            payload["dynamic_resolver_enabled"] = True
+        if manifest_provider is not None:
+            try:
+                reload_res = manifest_provider.reload()
+                _sync_always_resident(set(reload_res.get("always_resident_models") or ()))
+                payload["manifest_reloaded"] = True
+                payload["model_count"] = reload_res.get("model_count", 0)
+            except Exception as exc:
+                payload["manifest_reloaded"] = False
+                payload["manifest_error"] = f"{type(exc).__name__}: {exc}"
+        return payload
 
     @app.post("/api/roles/{role_id}/ensure-loaded")
     async def ensure_role_loaded(role_id: str, hardware_id: str = "auto") -> JSONResponse:
         if dynamic_provider is None:
+            if manifest_provider is not None:
+                selector = f"role:{role_id}" if hardware_id in ("", "auto") else f"role:{role_id}@{hardware_id}"
+                resolved = manifest_provider.resolve_model(selector)
+                if resolved is None:
+                    res_err = LAST_RESOLUTION_ERROR.get() or {}
+                    status_code = int(res_err.get("status_code") or 409)
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": str(
+                                res_err.get("error")
+                                or f"No qualified model promoted for role {role_id!r} (hardware={hardware_id!r})."
+                            ),
+                            "code": str(res_err.get("code") or "no_qualified_model_for_role"),
+                        },
+                        status_code=status_code,
+                    )
+                prov = LAST_RESOLVED_PROVENANCE.get() or {}
+                target_model = resolved.model_id
+                if proc_registry is not None and target_model:
+                    gen = await proc_registry.acquire(target_model)
+                    try:
+                        pass
+                    finally:
+                        gen.inflight = max(0, int(gen.inflight) - 1)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "role_id": prov.get("role_id") or role_id,
+                        "model_id": target_model,
+                        "hardware_id": prov.get("hardware_id") or hardware_id,
+                        "config_sha256": prov.get("config_sha256") or (resolved.routing_revision or ""),
+                        "resolution_source": prov.get("resolution_source") or "manifest",
+                    },
+                    status_code=200,
+                )
             return JSONResponse(
                 {"ok": False, "error": "Dynamic role resolver is not configured.", "code": "dynamic_resolver_disabled"},
                 status_code=503,
             )
         rec = dynamic_provider.resolve_role_payload(role_id, hardware_id=hardware_id)
         if rec is None:
+            res_err = LAST_RESOLUTION_ERROR.get() or {}
+            status_code = int(res_err.get("status_code") or 409)
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": f"No qualified model promoted for role {role_id!r} (hardware={hardware_id!r}).",
-                    "code": "no_qualified_model_for_role",
+                    "error": str(
+                        res_err.get("error")
+                        or f"No qualified model promoted for role {role_id!r} (hardware={hardware_id!r})."
+                    ),
+                    "code": str(res_err.get("code") or "no_qualified_model_for_role"),
                 },
-                status_code=409,
+                status_code=status_code,
             )
         target_model = str(rec.get("studio_model_id") or rec.get("model_id") or "").strip()
         if proc_registry is not None and target_model:
@@ -479,7 +573,7 @@ def create_gateway_app(
 
         requested_model = str(websocket.query_params.get("model") or "").strip()
         if not requested_model:
-            # Prefer an active always-resident or omni model, else default to Q8_0 omni
+            # Prefer an active always-resident or omni model, else resolve role:omni_sensory.
             active = getattr(proc_registry, "_active", {}) or {}
             resident = getattr(proc_registry, "_always_resident_models", set()) or set()
             for candidate in (*resident, *active.keys()):
@@ -487,10 +581,27 @@ def create_gateway_app(
                     requested_model = candidate
                     break
             if not requested_model:
-                requested_model = "atomicchat-lfm3-omni-2b-gguf-q8-0"
+                resolve_candidate = getattr(dataplane, "resolve_model", None) if dataplane is not None else None
+                if callable(resolve_candidate):
+                    try:
+                        role_res = resolve_candidate("role:omni_sensory")
+                        if role_res is not None and getattr(role_res, "model_id", None):
+                            requested_model = str(role_res.model_id)
+                    except Exception:
+                        pass
+            if not requested_model:
+                await websocket.close(
+                    code=1008,
+                    reason="No model specified and no omni/realtime model active",
+                )
+                return
 
         resolved_id = requested_model
-        resolve_fn = getattr(dataplane, "_resolve_model", None) if dataplane is not None else None
+        resolve_fn = (
+            getattr(dataplane, "resolve_model", None) or getattr(dataplane, "_resolve_model", None)
+            if dataplane is not None
+            else None
+        )
         if callable(resolve_fn):
             try:
                 resolved = resolve_fn(requested_model)

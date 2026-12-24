@@ -18,6 +18,9 @@ HttpGetFn = Callable[[str], tuple[int, dict[str, Any]]]
 LAST_RESOLVED_PROVENANCE: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
     "thoth_last_resolved_provenance", default=None
 )
+LAST_RESOLUTION_ERROR: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "thoth_last_resolution_error", default=None
+)
 
 
 def _default_http_get(url: str, *, timeout_s: float = 5.0) -> tuple[int, dict[str, Any]]:
@@ -101,11 +104,38 @@ class DynamicControlPlaneProvider:
         url = f"{self.resolver_url}/api/roles/{quote(role_id, safe='')}/resolve?hardware_id={quote(hardware_id, safe='')}"
         try:
             status, payload = self._http_get(url)
-        except ConnectionError:
+        except ConnectionError as exc:
+            LAST_RESOLUTION_ERROR.set({
+                "status_code": 503,
+                "code": "control_plane_unreachable",
+                "error": str(exc) or f"Control plane unreachable at {self.resolver_url}.",
+                "role_id": role_id,
+                "hardware_id": hardware_id,
+            })
             return None
 
         if status != 200 or not isinstance(payload, dict) or not payload.get("ok"):
+            err_code = str((payload or {}).get("code") or "") if isinstance(payload, dict) else ""
+            err_msg = str((payload or {}).get("error") or "") if isinstance(payload, dict) else ""
+            if status == 409 or err_code == "no_qualified_model_for_role":
+                LAST_RESOLUTION_ERROR.set({
+                    "status_code": 409,
+                    "code": err_code or "no_qualified_model_for_role",
+                    "error": err_msg or f"No qualified model promoted for role {role_id!r} (hardware={hardware_id!r}).",
+                    "role_id": role_id,
+                    "hardware_id": hardware_id,
+                })
+            else:
+                LAST_RESOLUTION_ERROR.set({
+                    "status_code": 503,
+                    "code": err_code or "control_plane_error",
+                    "error": err_msg or f"Control plane returned HTTP {status} for role {role_id!r}.",
+                    "role_id": role_id,
+                    "hardware_id": hardware_id,
+                })
             return None
+
+        LAST_RESOLUTION_ERROR.set(None)
 
         record = {
             **payload,
@@ -130,10 +160,14 @@ class DynamicControlPlaneProvider:
         entry = self._fallback_by_id.get(canonical)
         if entry is None:
             return None
+        if entry.hardware_id:
+            return entry.hardware_id
         cmd = [str(x) for x in (entry.cmd or [])]
         for i, tok in enumerate(cmd):
             if tok in ("--device", "-dev") and i + 1 < len(cmd):
                 dev = cmd[i + 1].strip().upper()
+                if dev.startswith("ROCM") or dev.startswith("HIP"):
+                    return "rx6800_hip"
                 if dev.startswith("CUDA"):
                     return "gtx1070"
                 if dev.startswith("VULKAN"):
@@ -202,19 +236,15 @@ class DynamicControlPlaneProvider:
             role_id, hw_id = parsed
             rec = self.resolve_role_payload(role_id, hardware_id=hw_id)
             if rec is None:
-                canonical_fb = self._fallback_aliases.get(requested)
-                if canonical_fb is not None:
-                    prov = {
-                        "resolved_model": canonical_fb,
+                # Fail closed on role:* selectors — never silently fall back to static aliases.
+                if LAST_RESOLUTION_ERROR.get() is None:
+                    LAST_RESOLUTION_ERROR.set({
+                        "status_code": 409,
+                        "code": "no_qualified_model_for_role",
+                        "error": f"No qualified model promoted for role {role_id!r} (hardware={hw_id!r}).",
                         "role_id": role_id,
                         "hardware_id": hw_id,
-                        "config_sha256": "",
-                        "resolution_source": "fallback-manifest",
-                    }
-                    with self._lock:
-                        self._provenance_by_model[canonical_fb] = prov
-                    LAST_RESOLVED_PROVENANCE.set(prov)
-                    return ResolvedModel(model_id=canonical_fb, engine_id="custom", request_name=requested)
+                    })
                 return None
             target = str(rec.get("studio_model_id") or rec.get("model_id") or "").strip()
             if not target:

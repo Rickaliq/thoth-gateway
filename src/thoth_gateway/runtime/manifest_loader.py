@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import socket
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -36,6 +37,11 @@ class ModelEntry:
     shutdown_timeout: float = 15.0
     placement_id: str = ""
     always_resident: bool = False
+    engine_id: str = "custom"
+    hardware_id: str = ""
+    canonical_role_id: str = ""
+    config_sha256: str = ""
+    vram_estimate_mib: Optional[int] = None
 
 
 def _parse_cmd(raw_cmd: Any) -> List[str]:
@@ -75,9 +81,16 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
             raise ValueError(f"Each model entry must have an 'id': {item!r}")
         if not item.get("cmd"):
             raise ValueError(f"Model '{item['id']}' is missing 'cmd'")
-        env = {str(k): str(v) for k, v in (item.get("env") or {}).items()}
+        raw_env = item.get("env") or {}
+        if isinstance(raw_env, dict) and ("set" in raw_env or "unset" in raw_env) and isinstance(raw_env.get("set", {}), dict):
+            env = {str(k): str(v) for k, v in (raw_env.get("set") or {}).items()}
+        elif isinstance(raw_env, dict):
+            env = {str(k): str(v) for k, v in raw_env.items()}
+        else:
+            env = {}
         aliases = [str(a) for a in (item.get("aliases") or [])]
         port_val = item.get("port")
+        vram_est = item.get("vram_estimate_mib")
         entries.append(
             ModelEntry(
                 id=str(item["id"]),
@@ -90,7 +103,13 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
                 health_path=str(item.get("health_path", "/health")),
                 ready_timeout=float(item.get("ready_timeout", 300.0)),
                 shutdown_timeout=float(item.get("shutdown_timeout", 15.0)),
+                placement_id=str(item.get("placement_id") or item.get("hardware_id") or ""),
                 always_resident=bool(item.get("always_resident", False)),
+                engine_id=str(item.get("engine_id") or "custom"),
+                hardware_id=str(item.get("hardware_id") or ""),
+                canonical_role_id=str(item.get("canonical_role_id") or ""),
+                config_sha256=str(item.get("config_sha256") or ""),
+                vram_estimate_mib=int(vram_est) if vram_est is not None else None,
             )
         )
     return settings, entries
@@ -143,7 +162,7 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
 
         spec = LaunchSpec(
             model_id=entry.id,
-            engine_id="custom",
+            engine_id=entry.engine_id or "custom",
             engine_install_id="manifest",
             executable=str(argv[0]),
             argv=argv[1:],
@@ -159,18 +178,56 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
 def build_model_resolver(entries: List[ModelEntry]) -> Callable[[str], Optional[Any]]:
     """Build a synchronous ModelResolver mapping model ids and aliases to ResolvedModel."""
     from thoth_gateway.dataplane.dataplane import ResolvedModel
+    from thoth_gateway.runtime.dynamic_resolver import (
+        LAST_RESOLUTION_ERROR,
+        LAST_RESOLVED_PROVENANCE,
+        parse_role_selector,
+    )
 
-    lookup: Dict[str, str] = {}
+    by_id: Dict[str, ModelEntry] = {e.id: e for e in entries}
+    lookup: Dict[str, ModelEntry] = {}
     for entry in entries:
-        lookup[entry.id] = entry.id
+        lookup[entry.id] = entry
         for alias in entry.aliases:
-            lookup[alias] = entry.id
+            lookup[alias] = entry
 
     def _resolve(requested: str) -> Optional[ResolvedModel]:
-        canonical = lookup.get(requested)
-        if canonical is None:
+        entry = lookup.get(requested)
+        parsed = parse_role_selector(requested)
+        if entry is None and parsed is not None:
+            role_id, hw_id = parsed
+            if hw_id == "auto":
+                entry = lookup.get(f"role:{role_id}")
+            else:
+                entry = lookup.get(f"role:{role_id}@{hw_id}")
+        if entry is None:
+            if parsed is not None:
+                role_id, hw_id = parsed
+                LAST_RESOLUTION_ERROR.set({
+                    "status_code": 409,
+                    "code": "no_qualified_model_for_role",
+                    "error": f"No qualified model promoted for role {role_id!r} (hardware={hw_id!r}).",
+                    "role_id": role_id,
+                    "hardware_id": hw_id,
+                })
             return None
-        return ResolvedModel(model_id=canonical, engine_id="custom")
+        LAST_RESOLUTION_ERROR.set(None)
+        prov_role = entry.canonical_role_id or (parsed[0] if parsed is not None else "")
+        prov_hw = entry.hardware_id or (parsed[1] if parsed is not None else "")
+        LAST_RESOLVED_PROVENANCE.set({
+            "resolved_model": entry.id,
+            "role_id": prov_role,
+            "hardware_id": prov_hw,
+            "config_sha256": entry.config_sha256,
+            "resolution_source": "manifest",
+        })
+        return ResolvedModel(
+            model_id=entry.id,
+            use_model_name=entry.id,
+            engine_id=entry.engine_id or "custom",
+            request_name=requested,
+            routing_revision=entry.config_sha256 or None,
+        )
 
     return _resolve
 
@@ -191,3 +248,68 @@ def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[
         return list(models)
 
     return _catalog
+
+
+class ReloadableManifestProvider:
+    """Thread-safe hot-reloadable wrapper around a thoth.yaml manifest."""
+
+    def __init__(self, config_path: str | Path, initial_entries: Optional[List[ModelEntry]] = None) -> None:
+        self.config_path = Path(config_path)
+        self._lock = threading.Lock()
+        self._entries: List[ModelEntry] = list(initial_entries or [])
+        self._resolver = build_model_resolver(self._entries)
+        self._launch = build_launch_factory(self._entries)
+        self._catalog = build_catalog_provider(self._entries)
+        self._settings: Dict[str, Any] = {}
+
+    @property
+    def entries(self) -> List[ModelEntry]:
+        with self._lock:
+            return list(self._entries)
+
+    @property
+    def always_resident_models(self) -> set[str]:
+        with self._lock:
+            return {e.id for e in self._entries if e.always_resident}
+
+    def reload(self) -> Dict[str, Any]:
+        settings, new_entries = load_gateway_config(self.config_path)
+        new_resolver = build_model_resolver(new_entries)
+        new_launch = build_launch_factory(new_entries)
+        new_catalog = build_catalog_provider(new_entries)
+        with self._lock:
+            prev_count = len(self._entries)
+            self._settings = settings
+            self._entries = list(new_entries)
+            self._resolver = new_resolver
+            self._launch = new_launch
+            self._catalog = new_catalog
+        resident = {e.id for e in new_entries if e.always_resident}
+        return {
+            "ok": True,
+            "path": str(self.config_path),
+            "previous_model_count": prev_count,
+            "model_count": len(new_entries),
+            "always_resident_models": sorted(resident),
+        }
+
+    def resolve_model(self, requested: str) -> Optional[Any]:
+        with self._lock:
+            resolver = self._resolver
+        return resolver(requested)
+
+    def build_launch_factory(self) -> LaunchFactory:
+        async def _launch(model_id: str) -> tuple[LaunchSpec, str, Optional[str]]:
+            with self._lock:
+                factory = self._launch
+            return await factory(model_id)
+
+        return _launch
+
+    def build_catalog_provider(self) -> Callable[[], List[Dict[str, Any]]]:
+        def _catalog() -> List[Dict[str, Any]]:
+            with self._lock:
+                cat = self._catalog
+            return cat()
+
+        return _catalog

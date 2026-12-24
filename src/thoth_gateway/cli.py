@@ -29,6 +29,7 @@ async def _serve_async(
     proc_registry = None
     dataplane = None
     dynamic_provider = None
+    manifest_provider = None
     settings: dict = {}
 
     if resolver_url or config_path:
@@ -74,16 +75,19 @@ async def _serve_async(
                 catalog=dynamic_provider.build_catalog_provider(),
             )
         else:
+            from thoth_gateway.runtime.manifest_loader import ReloadableManifestProvider
+
+            manifest_provider = ReloadableManifestProvider(config_path, initial_entries=entries)
             proc_registry = ProcessRegistry(
-                build_launch_factory(entries),
+                manifest_provider.build_launch_factory(),
                 idle_ttl=ttl_val,
                 state_dir=state_dir,
                 always_resident_models=always_resident,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
-                resolve_model=build_model_resolver(entries),
-                catalog=build_catalog_provider(entries),
+                resolve_model=manifest_provider.resolve_model,
+                catalog=manifest_provider.build_catalog_provider(),
             )
 
     hook_pipeline = None
@@ -106,6 +110,7 @@ async def _serve_async(
         registry=proc_registry,
         dataplane=dataplane,
         dynamic_provider=dynamic_provider,
+        manifest_provider=manifest_provider,
         hook_pipeline=hook_pipeline,
         layer_controller=layer_controller,
     )
