@@ -17,6 +17,70 @@ from thoth_gateway.config import DEFAULT_HOST, DEFAULT_PORT
 from thoth_gateway.server import create_gateway_app
 
 
+def _gguf_file_size_from_cmd(cmd: list[str]) -> int | None:
+    idx = 0
+    while idx < len(cmd):
+        tok = str(cmd[idx])
+        candidate: str | None = None
+        if tok in ("-m", "--model") and idx + 1 < len(cmd):
+            candidate = str(cmd[idx + 1])
+            idx += 2
+        elif tok.startswith("--model="):
+            candidate = tok[len("--model=") :]
+            idx += 1
+        else:
+            idx += 1
+        if candidate:
+            p = Path(candidate)
+            if p.is_file():
+                try:
+                    return p.stat().st_size
+                except OSError:
+                    return None
+    return None
+
+
+def _build_vram_admission(
+    settings: dict,
+    entries: list,
+    *,
+    manifest_provider=None,
+):
+    from thoth_gateway.dataplane.vram import VramAdmission
+    from thoth_gateway.dataplane.vram_estimates import DEFAULT_SAFETY_MARGIN_MIB
+
+    async def _model_info(model_id: str) -> dict | None:
+        source_entries = manifest_provider.entries if manifest_provider is not None else entries
+        for entry in source_entries:
+            if entry.id == model_id:
+                return {
+                    "vram_estimate_mib": entry.vram_estimate_mib,
+                    "file_size": _gguf_file_size_from_cmd(entry.cmd),
+                }
+        return None
+
+    mode = os.environ.get("THOTH_VRAM_ADMISSION")
+    if mode is None:
+        mode = settings.get("vram_admission", "enforce")
+    envelope = os.environ.get("THOTH_WORKSTATION_ENVELOPE")
+    if envelope is None:
+        envelope = settings.get("workstation_envelope", "work")
+    margin = os.environ.get("THOTH_VRAM_SAFETY_MARGIN_MIB")
+    if margin is None:
+        margin = settings.get("vram_safety_margin_mib", DEFAULT_SAFETY_MARGIN_MIB)
+
+    admission = VramAdmission(model_info=_model_info)
+    admission.apply_settings(
+        {
+            "vram_admission": mode,
+            "workstation_envelope": envelope,
+            "vram_safety_margin_mib": margin,
+            "vram_estimates": settings.get("vram_estimates") or {},
+        }
+    )
+    return admission
+
+
 async def _serve_async(
     host: str,
     port: int,
@@ -63,9 +127,11 @@ async def _serve_async(
                 resolver_url=resolver_url,
                 fallback_entries=entries,
             )
+            vram_admission = _build_vram_admission(settings, entries)
             proc_registry = ProcessRegistry(
                 dynamic_provider.build_launch_factory(),
                 idle_ttl=ttl_val,
+                admission=vram_admission,
                 state_dir=state_dir,
                 always_resident_models=always_resident,
             )
@@ -78,9 +144,15 @@ async def _serve_async(
             from thoth_gateway.runtime.manifest_loader import ReloadableManifestProvider
 
             manifest_provider = ReloadableManifestProvider(config_path, initial_entries=entries)
+            vram_admission = _build_vram_admission(
+                settings,
+                entries,
+                manifest_provider=manifest_provider,
+            )
             proc_registry = ProcessRegistry(
                 manifest_provider.build_launch_factory(),
                 idle_ttl=ttl_val,
+                admission=vram_admission,
                 state_dir=state_dir,
                 always_resident_models=always_resident,
             )

@@ -26,7 +26,12 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 import httpx
 
 from logging import getLogger as get_logger
-from thoth_gateway.runtime.launch_spec import EnvSpec, LaunchSpec
+from thoth_gateway.runtime.launch_spec import (
+    EnvSpec,
+    LaunchSpec,
+    _extract_argv_flag,
+    launch_device_target,
+)
 from thoth_gateway.dataplane.ring import EventRing
 from thoth_gateway.dataplane.state_lease import StateLeaseStore, read_proc_start_ticks
 
@@ -84,13 +89,190 @@ class RegistryError(RuntimeError):
         return status, dict(payload), str(trace_code).lower()
 
 
+class RocmSafetyError(RegistryError):
+    """A ROCm/HIP launch refused by the protected-desktop safety guard."""
+
+    code = "ROCM_SAFETY_VIOLATION"
+    http_status = 422
+
+    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+        self.detail: dict[str, Any] = dict(detail or {})
+        super().__init__(message)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": str(self),
+            "code": self.code,
+            "detail": dict(self.detail),
+        }
+
+
+class GpuCooldownError(RegistryError):
+    """A launch refused because its target GPU is cooling down after a fault."""
+
+    code = "GPU_RESET_COOLDOWN"
+    http_status = 503
+
+    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+        self.detail: dict[str, Any] = dict(detail or {})
+        super().__init__(message)
+
+    def payload(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "ok": False,
+            "error": str(self),
+            "code": self.code,
+            "detail": dict(self.detail),
+        }
+        if "retry_after" in self.detail and self.detail["retry_after"] is not None:
+            body["retry_after"] = self.detail["retry_after"]
+        return body
+
+
+DEFAULT_ROCM_PROTECTED_MARGIN_MIB = 2560
+DEFAULT_ROCM_MIN_FIT_TARGET_MIB = 2048
+DEFAULT_ROCM_RECOMMENDED_FIT_TARGET_MIB = 2560
+DEFAULT_SIGABRT_COOLDOWN_SECONDS = 45.0
+DEFAULT_VRAM_SETTLE_TIMEOUT_SECONDS = 10.0
+DEFAULT_ROCM_POST_TERMINATE_SLEEP_SECONDS = 0.5
+_VRAM_SETTLE_TOLERANCE_MIB = 256
+
+_GPU_RESET_LOG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"vram is lost", re.IGNORECASE),
+    re.compile(r"gpu reset", re.IGNORECASE),
+    re.compile(r"mode1 reset", re.IGNORECASE),
+    re.compile(r"amdgpu_job_timedout", re.IGNORECASE),
+    re.compile(r"ring gfx", re.IGNORECASE),
+    re.compile(r"failed to suspend process", re.IGNORECASE),
+    re.compile(r"ggml_cuda_error", re.IGNORECASE),
+    re.compile(r"\bhiperror\b", re.IGNORECASE),
+    re.compile(r"svm_range", re.IGNORECASE),
+    re.compile(r"init_user_pages", re.IGNORECASE),
+    re.compile(r"mtmd_subcontext", re.IGNORECASE),
+    re.compile(r"amdgpu:.*fault", re.IGNORECASE),
+)
+_ABNORMAL_EXIT_CODES = frozenset({-6, -7, -11, 134, 135, 139})
+
+
+def _classify_gpu_fault(
+    exit_code: Optional[int],
+    log_lines: Iterable[str],
+    failure_reason: Optional[str] = None,
+    *,
+    sigabrt_cooldown_seconds: float = DEFAULT_SIGABRT_COOLDOWN_SECONDS,
+) -> Optional[dict[str, Any]]:
+    """Classify an engine exit/log tail as a GPU reset or abnormal crash."""
+    blob_parts = [str(line) for line in log_lines]
+    if failure_reason:
+        blob_parts.append(str(failure_reason))
+    blob = "\n".join(blob_parts)
+    for pattern in _GPU_RESET_LOG_PATTERNS:
+        match = pattern.search(blob)
+        if match:
+            return {
+                "severity": "reset",
+                "latched": True,
+                "cooldown_seconds": None,
+                "reason": f"GPU reset/driver fault detected ({match.group(0)})",
+            }
+    if exit_code is not None and int(exit_code) in _ABNORMAL_EXIT_CODES:
+        return {
+            "severity": "crash",
+            "latched": False,
+            "cooldown_seconds": max(1.0, float(sigabrt_cooldown_seconds)),
+            "reason": f"Engine exited abnormally (code {exit_code})",
+        }
+    return None
+
+
+def _argv_flag_present(argv: Iterable[Any], flag: str) -> bool:
+    prefix = f"{flag}="
+    for item in argv:
+        if isinstance(item, str) and (item == flag or item.startswith(prefix)):
+            return True
+    return False
+
+
+def _argv_bool_enabled(argv: list[Any], flag: str) -> bool:
+    """Return True when ``--flag`` is enabled (bare flag or on/true/1/yes)."""
+    prefix = f"{flag}="
+    found = False
+    for idx, item in enumerate(argv):
+        if not isinstance(item, str):
+            continue
+        if item.startswith(prefix):
+            val = item[len(prefix) :].strip().lower()
+            found = val in ("on", "true", "1", "yes")
+        elif item == flag:
+            if idx + 1 < len(argv) and isinstance(argv[idx + 1], str):
+                nxt = argv[idx + 1].strip().lower()
+                if nxt.startswith("-"):
+                    found = True
+                else:
+                    found = nxt in ("on", "true", "1", "yes")
+            else:
+                found = True
+    return found
+
+
+def _default_vram_used_mib_reader(path: str) -> Optional[int]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+        return max(0, int(raw) // (1024 * 1024))
+    except (OSError, ValueError):
+        return None
+
+
+def _discover_amd_vram_used_paths(drm_root: Path = Path("/sys/class/drm")) -> list[str]:
+    if not drm_root.is_dir():
+        return []
+    seen: set[str] = set()
+    paths: list[str] = []
+    for dev in sorted(drm_root.glob("card*/device")):
+        try:
+            resolved = dev.resolve()
+        except OSError:
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            vendor = (resolved / "vendor").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x1002" and (resolved / "mem_info_vram_used").is_file():
+            paths.append(str(resolved / "mem_info_vram_used"))
+    return paths
+
+
+def _cooldown_key_for_spec(spec: LaunchSpec) -> Optional[str]:
+    target = launch_device_target(spec)
+    if target.vendor in ("amd", "nvidia"):
+        return target.vendor
+    return None
+
+
+def _normalize_cooldown_key(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    norm = _normalize_target_gpu(raw)
+    if norm == "rx6800":
+        return "amd"
+    if norm == "gtx1070":
+        return "nvidia"
+    val = str(raw).strip().lower()
+    return val if val else None
+
+
 _GPU_ICD_BY_TARGET: dict[str, str] = {
     "rx6800": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
     "gtx1070": "/usr/share/vulkan/icd.d/nvidia_icd.json",
 }
 _GPU_VRAM_LIMIT_BYTES: dict[str, int] = {
     "gtx1070": int(7.8 * 1024**3),
-    "rx6800": int(15.6 * 1024**3),
+    "rx6800": int(13.5 * 1024**3),
 }
 
 
@@ -284,6 +466,10 @@ class Generation:
     lease_owner: Optional[str] = None
     always_resident: bool = False
     health_path: Optional[str] = None
+    is_rocm: bool = False
+    gpu_cooldown_key: Optional[str] = None
+    vram_used_paths: list[str] = field(default_factory=list)
+    vram_baseline_mib: Optional[int] = None
     _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
     _terminated: bool = False
     _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -313,6 +499,10 @@ class ProcessRegistry:
         admission: Optional[Any] = None,
         state_dir: Optional[str | Path] = None,
         always_resident_models: Optional[Iterable[str]] = None,
+        vram_used_reader: Optional[Callable[[str], Optional[int]]] = None,
+        vram_settle_timeout: float = DEFAULT_VRAM_SETTLE_TIMEOUT_SECONDS,
+        rocm_terminate_cooldown: float = DEFAULT_ROCM_POST_TERMINATE_SLEEP_SECONDS,
+        sigabrt_cooldown_seconds: float = DEFAULT_SIGABRT_COOLDOWN_SECONDS,
     ) -> None:
         self._launch_factory = launch_factory
         self.readiness_timeout = readiness_timeout
@@ -350,6 +540,11 @@ class ProcessRegistry:
         self._gpu_overrides: dict[str, str] = {}
         self._active_gpu_targets: dict[str, str] = {}
         self._always_resident_models: set[str] = set(always_resident_models or ())
+        self._gpu_cooldowns: dict[str, dict[str, Any]] = {}
+        self._vram_used_reader = vram_used_reader or _default_vram_used_mib_reader
+        self.vram_settle_timeout = max(0.0, float(vram_settle_timeout))
+        self.rocm_terminate_cooldown = max(0.0, float(rocm_terminate_cooldown))
+        self.sigabrt_cooldown_seconds = max(1.0, float(sigabrt_cooldown_seconds))
         # VRAM admission runs after the LaunchSpec is known and before any
         # process is spawned. It is optional so CPU-only and test registries are
         # unchanged; ``off`` is the manager's default.
@@ -358,6 +553,318 @@ class ProcessRegistry:
             binder = getattr(admission, "bind_activity", None)
             if binder is not None:
                 binder(self._record_admission_activity)
+
+    @property
+    def vram(self) -> Optional[Any]:
+        """Expose the wired VRAM admission controller for admin endpoints."""
+        return self._admission
+
+    def _is_protected_desktop_amd(self, spec: LaunchSpec) -> bool:
+        target = launch_device_target(spec)
+        if target.vendor != "amd":
+            return False
+        if self._admission is None:
+            return True
+        fn = getattr(self._admission, "effective_margin_mib", None)
+        if not callable(fn):
+            return True
+        try:
+            return int(fn("amd")) >= DEFAULT_ROCM_PROTECTED_MARGIN_MIB
+        except Exception:  # noqa: BLE001 - fail closed on protected desktop
+            return True
+
+    def _check_rocm_safety(self, spec: LaunchSpec) -> None:
+        """Fail closed on unsafe ROCm/HIP launches targeting protected-desktop AMD GPUs."""
+        target = launch_device_target(spec)
+        if not target.is_rocm:
+            return
+        if not self._is_protected_desktop_amd(spec):
+            return
+        argv = list(spec.argv or ())
+        fit_enabled = _argv_bool_enabled(argv, "--fit")
+        fit_target_raw = _extract_argv_flag(argv, "--fit-target")
+        fit_target: Optional[int] = None
+        if fit_target_raw is not None:
+            try:
+                fit_target = int(fit_target_raw)
+            except ValueError:
+                fit_target = None
+
+        mmproj_raw = _extract_argv_flag(argv, "--mmproj")
+        mmproj_cpu = _argv_flag_present(argv, "--no-mmproj-offload") or (
+            _extract_argv_flag(argv, "--mmproj-offload") or ""
+        ).strip().lower() in ("off", "false", "0", "no")
+
+        ngl_raw = _extract_argv_flag(argv, "--n-gpu-layers") or _extract_argv_flag(argv, "-ngl")
+        aggressive_ngl = False
+        if ngl_raw is not None:
+            norm_ngl = ngl_raw.strip().lower()
+            if norm_ngl in ("99", "all", "-1"):
+                aggressive_ngl = True
+            else:
+                try:
+                    aggressive_ngl = int(norm_ngl) > 0
+                except ValueError:
+                    aggressive_ngl = True
+        else:
+            aggressive_ngl = True
+
+        def _reject(reason: str, **extra: Any) -> None:
+            detail = {
+                "model": spec.model_id,
+                "engine": spec.engine_id,
+                "backend": target.backend,
+                "device": target.device_arg,
+                "fit_enabled": fit_enabled,
+                "fit_target_mib": fit_target,
+                "mmproj": bool(mmproj_raw),
+                "mmproj_cpu": mmproj_cpu,
+                "n_gpu_layers": ngl_raw,
+                "min_fit_target_mib": DEFAULT_ROCM_MIN_FIT_TARGET_MIB,
+                "recommended_fit_target_mib": DEFAULT_ROCM_RECOMMENDED_FIT_TARGET_MIB,
+                **extra,
+            }
+            self.activities.append(
+                {"type": "rocm_safety_rejected", **detail, "reason": reason, "timestamp": time.time()}
+            )
+            raise RocmSafetyError(reason, detail=detail)
+
+        if mmproj_raw and not mmproj_cpu:
+            if not fit_enabled or fit_target is None or fit_target < DEFAULT_ROCM_MIN_FIT_TARGET_MIB:
+                _reject(
+                    f"ROCm/HIP launch for '{spec.model_id}' uses --mmproj on protected-desktop "
+                    "AMD GPU without --no-mmproj-offload or --fit on --fit-target >= "
+                    f"{DEFAULT_ROCM_MIN_FIT_TARGET_MIB} MiB."
+                )
+
+        if aggressive_ngl and (
+            not fit_enabled or fit_target is None or fit_target < DEFAULT_ROCM_MIN_FIT_TARGET_MIB
+        ):
+            _reject(
+                f"ROCm/HIP launch for '{spec.model_id}' offloads layers to protected-desktop "
+                "AMD GPU without --fit on --fit-target >= "
+                f"{DEFAULT_ROCM_MIN_FIT_TARGET_MIB} MiB (got --fit={fit_enabled}, "
+                f"--fit-target={fit_target_raw!r})."
+            )
+
+        if (
+            fit_enabled
+            and fit_target is not None
+            and DEFAULT_ROCM_MIN_FIT_TARGET_MIB <= fit_target < DEFAULT_ROCM_RECOMMENDED_FIT_TARGET_MIB
+        ):
+            warning = (
+                f"ROCm/HIP launch for '{spec.model_id}' uses --fit-target {fit_target} MiB "
+                f"below recommended desktop reserve {DEFAULT_ROCM_RECOMMENDED_FIT_TARGET_MIB} MiB."
+            )
+            logger.warning(warning)
+            self.activities.append(
+                {
+                    "type": "rocm_safety_warning",
+                    "model": spec.model_id,
+                    "fit_target_mib": fit_target,
+                    "recommended_fit_target_mib": DEFAULT_ROCM_RECOMMENDED_FIT_TARGET_MIB,
+                    "reason": warning,
+                    "timestamp": time.time(),
+                }
+            )
+
+    def _prune_expired_cooldowns(self) -> None:
+        now = time.monotonic()
+        expired = [
+            key
+            for key, entry in self._gpu_cooldowns.items()
+            if not entry.get("latched")
+            and entry.get("until_monotonic") is not None
+            and now >= float(entry["until_monotonic"])
+        ]
+        for key in expired:
+            self._gpu_cooldowns.pop(key, None)
+
+    def cooldown_status(self) -> list[dict[str, Any]]:
+        """Return active GPU fault cooldowns with remaining retry_after seconds."""
+        self._prune_expired_cooldowns()
+        now = time.monotonic()
+        rows: list[dict[str, Any]] = []
+        for key, entry in sorted(self._gpu_cooldowns.items()):
+            until = entry.get("until_monotonic")
+            retry_after = (
+                None if entry.get("latched") or until is None else round(max(0.0, float(until) - now), 2)
+            )
+            rows.append(
+                {
+                    "device": key,
+                    "reason": entry.get("reason"),
+                    "severity": entry.get("severity"),
+                    "latched": bool(entry.get("latched")),
+                    "retry_after": retry_after,
+                    "opened_at": entry.get("opened_at"),
+                    "model": entry.get("model"),
+                    "exit_code": entry.get("exit_code"),
+                    "pid": entry.get("pid"),
+                }
+            )
+        return rows
+
+    def clear_gpu_cooldown(self, device: Optional[str] = None) -> list[str]:
+        """Clear one GPU cooldown (or all active cooldowns when *device* is None)."""
+        if device is None or str(device).strip().lower() in ("", "all"):
+            cleared = sorted(self._gpu_cooldowns.keys())
+            self._gpu_cooldowns.clear()
+        else:
+            key = _normalize_cooldown_key(device)
+            cleared = [key] if key and self._gpu_cooldowns.pop(key, None) is not None else []
+        if cleared:
+            self.activities.append(
+                {
+                    "type": "gpu_cooldown_cleared",
+                    "devices": cleared,
+                    "timestamp": time.time(),
+                }
+            )
+        return cleared
+
+    def _check_gpu_cooldown(self, spec: LaunchSpec) -> None:
+        self._prune_expired_cooldowns()
+        key = _cooldown_key_for_spec(spec)
+        if not key:
+            return
+        entry = self._gpu_cooldowns.get(key)
+        if entry is None:
+            return
+        now = time.monotonic()
+        until = entry.get("until_monotonic")
+        retry_after = (
+            None if entry.get("latched") or until is None else round(max(0.1, float(until) - now), 2)
+        )
+        detail = {
+            "device": key,
+            "model": spec.model_id,
+            "reason": entry.get("reason"),
+            "severity": entry.get("severity"),
+            "latched": bool(entry.get("latched")),
+            "retry_after": retry_after,
+            "source_model": entry.get("model"),
+        }
+        if entry.get("latched"):
+            msg = (
+                f"GPU '{key}' is latched in reset cooldown ({entry.get('reason')}); "
+                "clear via POST /api/admin/gpu-cooldown/clear after verifying driver health."
+            )
+        else:
+            msg = (
+                f"GPU '{key}' is in post-crash cooldown ({entry.get('reason')}); "
+                f"retry in {retry_after:.1f}s."
+            )
+        raise GpuCooldownError(msg, detail=detail)
+
+    def inspect_generation_fault(
+        self, generation: Generation, *, hint: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        """Classify a generation's exit code/logs and open a GPU cooldown if faulted."""
+        key = generation.gpu_cooldown_key
+        if not key:
+            return None
+        exit_code = generation.exit_code
+        if exit_code is None and generation.process is not None:
+            try:
+                polled = generation.process.poll()
+            except Exception:  # noqa: BLE001
+                polled = None
+            if polled is not None:
+                exit_code = polled
+                generation.exit_code = polled
+        log_tail = generation.logs.values()[-40:] if getattr(generation, "logs", None) is not None else []
+        info = _classify_gpu_fault(
+            exit_code,
+            log_tail,
+            hint or generation.failure_reason,
+            sigabrt_cooldown_seconds=self.sigabrt_cooldown_seconds,
+        )
+        if info is None:
+            return None
+        existing = self._gpu_cooldowns.get(key)
+        # Never downgrade a latched reset cooldown to a timed crash cooldown.
+        if existing and existing.get("latched") and not info.get("latched"):
+            return existing
+        until = (
+            None
+            if info.get("latched")
+            else time.monotonic() + float(info.get("cooldown_seconds") or self.sigabrt_cooldown_seconds)
+        )
+        entry = {
+            "device": key,
+            "reason": info["reason"],
+            "severity": info["severity"],
+            "latched": bool(info.get("latched")),
+            "until_monotonic": until,
+            "opened_at": time.time(),
+            "model": generation.model_id,
+            "exit_code": exit_code,
+            "pid": getattr(getattr(generation, "process", None), "pid", None),
+        }
+        self._gpu_cooldowns[key] = entry
+        logger.error("GPU cooldown opened device=%s severity=%s reason=%s", key, entry["severity"], entry["reason"])
+        self.activities.append(
+            {
+                "type": "gpu_cooldown_opened",
+                "device": key,
+                "severity": entry["severity"],
+                "latched": entry["latched"],
+                "reason": entry["reason"],
+                "model": generation.model_id,
+                "exit_code": exit_code,
+                "timestamp": time.time(),
+            }
+        )
+        return entry
+
+    def _read_total_vram_used_mib(self, paths: list[str]) -> Optional[int]:
+        if not paths:
+            return None
+        total = 0
+        got_any = False
+        for path in paths:
+            val = self._vram_used_reader(path)
+            if val is not None:
+                total += max(0, int(val))
+                got_any = True
+        return total if got_any else None
+
+    async def _wait_vram_settled(self, generation: Generation) -> None:
+        if not generation.is_rocm:
+            return
+        paths = list(generation.vram_used_paths)
+        baseline = generation.vram_baseline_mib
+        if paths and self.vram_settle_timeout > 0:
+            deadline = time.monotonic() + self.vram_settle_timeout
+            prev_val: Optional[int] = None
+            saw_drop = False
+            settled = False
+            while time.monotonic() < deadline:
+                cur = self._read_total_vram_used_mib(paths)
+                if cur is None:
+                    settled = True
+                    break
+                if baseline is not None and cur <= baseline + _VRAM_SETTLE_TOLERANCE_MIB:
+                    settled = True
+                    break
+                if prev_val is not None:
+                    if cur < prev_val - 64:
+                        saw_drop = True
+                    elif baseline is None and saw_drop and abs(cur - prev_val) <= 32:
+                        settled = True
+                        break
+                prev_val = cur
+                await asyncio.sleep(0.25)
+            if not settled:
+                logger.warning(
+                    "AMD/ROCm VRAM did not settle within %.1fs after terminating model=%s (baseline=%s)",
+                    self.vram_settle_timeout,
+                    generation.model_id,
+                    baseline,
+                )
+        if self.rocm_terminate_cooldown > 0:
+            await asyncio.sleep(self.rocm_terminate_cooldown)
 
     def reconcile_orphans(self, *, kill_grace_s: float = 2.0) -> list[dict[str, Any]]:
         """Reap any orphaned engine processes recorded in durable state leases."""
@@ -924,6 +1431,11 @@ class ProcessRegistry:
         *,
         admission_token: Optional[Any] = None,
     ) -> Generation:
+        self._check_gpu_cooldown(spec)
+        self._check_rocm_safety(spec)
+        target = launch_device_target(spec)
+        vram_used_paths = _discover_amd_vram_used_paths() if target.is_rocm else []
+        vram_baseline_mib = self._read_total_vram_used_mib(vram_used_paths) if vram_used_paths else None
         port = _free_loopback_port()
         argv = [_resolve_arg(item, port, artifact_dir) for item in spec.argv]
         env = dict(os.environ)
@@ -971,6 +1483,10 @@ class ProcessRegistry:
             admission_token=admission_token,
             always_resident=is_resident,
             health_path=getattr(spec, "health_path", None) or None,
+            is_rocm=target.is_rocm,
+            gpu_cooldown_key=target.vendor if target.vendor in ("amd", "nvidia") else None,
+            vram_used_paths=vram_used_paths,
+            vram_baseline_mib=vram_baseline_mib,
         )
         # A restarted build may expose a different optional counting route than
         # the previous process under the same nominal revision. Re-probe once.
@@ -1000,6 +1516,7 @@ class ProcessRegistry:
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
                 generation.failure_reason = str(exc)[:512] or type(exc).__name__
+                self.inspect_generation_fault(generation, hint=generation.failure_reason)
                 self._remember_failure(generation)
             else:
                 generation.draining = True
@@ -1170,6 +1687,7 @@ class ProcessRegistry:
         generation.exit_code = generation.process.returncode
         if not generation.draining and not self._closed:
             generation.failure_reason = f"Engine exited unexpectedly (code {generation.exit_code})"
+            self.inspect_generation_fault(generation, hint=generation.failure_reason)
             self._remember_failure(generation)
             if self._active.get(generation.model_id) is generation:
                 self._active.pop(generation.model_id, None)
@@ -1206,6 +1724,15 @@ class ProcessRegistry:
                 pass
             while process.poll() is None:
                 await asyncio.sleep(0.01)
+            # Ensure all descendants in the process group are gone before
+            # releasing VRAM reservations or spawning the next engine.
+            pg_deadline = time.monotonic() + 5.0
+            while time.monotonic() < pg_deadline:
+                try:
+                    os.killpg(process.pid, 0)
+                except (ProcessLookupError, PermissionError, OSError):
+                    break
+                await asyncio.sleep(0.05)
             generation.exit_code = process.returncode
             generation._terminated = True
             generation.ready = False
@@ -1221,6 +1748,10 @@ class ProcessRegistry:
             if watch and watch is not asyncio.current_task() and not watch.done():
                 watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
+            if not generation.draining and not self._closed:
+                self.inspect_generation_fault(generation)
+            if generation.is_rocm:
+                await self._wait_vram_settled(generation)
             self._generations.pop(process.pid, None)
             if self._lease_store is not None:
                 self._lease_store.remove_lease(process.pid)
@@ -1242,7 +1773,9 @@ class ProcessRegistry:
         self.activities.append({"type": kind, **dict(payload), "timestamp": time.time()})
 
     async def _admit_launch(self, spec: LaunchSpec) -> Optional[Any]:
-        """Run the optional admission check before any process is spawned."""
+        """Run cooldown, ROCm safety, and VRAM admission checks before spawning."""
+        self._check_gpu_cooldown(spec)
+        self._check_rocm_safety(spec)
         if self._admission is None:
             return None
         admit = getattr(self._admission, "admit", None)
@@ -1252,9 +1785,19 @@ class ProcessRegistry:
 
         try:
             return await admit(spec)
-        except VramAdmissionError:
+        except (VramAdmissionError, RocmSafetyError, GpuCooldownError):
             raise
-        except Exception:  # noqa: BLE001 - admission must never block every start
+        except Exception as exc:  # noqa: BLE001 - fail closed on protected-desktop AMD
+            if self._is_protected_desktop_amd(spec):
+                logger.exception(
+                    "VRAM admission check failed for protected-desktop AMD target model=%s; refusing launch",
+                    spec.model_id,
+                )
+                raise RocmSafetyError(
+                    f"VRAM admission check failed for protected-desktop AMD launch '{spec.model_id}': "
+                    f"{type(exc).__name__}: {exc}",
+                    detail={"model": spec.model_id, "exception": type(exc).__name__},
+                ) from exc
             logger.exception("VRAM admission check failed; admitting the launch")
             return None
 

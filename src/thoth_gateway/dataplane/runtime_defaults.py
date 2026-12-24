@@ -35,6 +35,7 @@ LIVE_APPLIED_SETTINGS = frozenset(
         "vram_admission",
         "vram_safety_margin_mib",
         "vram_estimates",
+        "workstation_envelope",
     }
 )
 

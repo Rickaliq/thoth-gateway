@@ -184,7 +184,17 @@ def create_gateway_app(
         running = []
         if hasattr(proc_registry, "snapshot"):
             running = proc_registry.snapshot()
-        return {"online": True, "gateway": "thoth-gateway", "running": running}
+        cooldowns = (
+            proc_registry.cooldown_status()
+            if hasattr(proc_registry, "cooldown_status")
+            else []
+        )
+        return {
+            "online": True,
+            "gateway": "thoth-gateway",
+            "running": running,
+            "gpu_cooldowns": cooldowns,
+        }
 
     @app.get("/api/runtime/lanes")
     def runtime_lanes() -> dict[str, Any]:
@@ -479,6 +489,13 @@ def create_gateway_app(
                 thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
             )
         except Exception as exc:
+            from thoth_gateway.dataplane.registry import RegistryError
+
+            if isinstance(exc, RegistryError):
+                status, body, _code = RegistryError.response(exc)
+                if "ok" not in body:
+                    body = {"ok": False, **body}
+                return JSONResponse(body, status_code=status)
             logger.exception("ensure_spec failed for model=%s", model_id)
             return JSONResponse(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
@@ -534,6 +551,36 @@ def create_gateway_app(
                 "amd_margin_mib": vram.effective_margin_mib("amd"),
                 "nvidia_margin_mib": vram.effective_margin_mib("nvidia"),
             },
+            status_code=200,
+        )
+
+    @app.post("/api/admin/gpu-cooldown/clear")
+    async def admin_clear_gpu_cooldown(request: Request) -> JSONResponse:
+        if proc_registry is None or not hasattr(proc_registry, "clear_gpu_cooldown"):
+            return JSONResponse(
+                {"ok": False, "error": "ProcessRegistry cooldown control is unavailable."},
+                status_code=503,
+            )
+        device: str | None = None
+        try:
+            raw = await request.body()
+            if raw and raw.strip():
+                body = await request.json()
+                if not isinstance(body, dict):
+                    return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+                if body.get("device") is not None:
+                    device = str(body["device"])
+        except Exception as exc:
+            logger.debug("Invalid JSON body on /api/admin/gpu-cooldown/clear: %s", exc)
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        cleared = proc_registry.clear_gpu_cooldown(device)
+        remaining = (
+            proc_registry.cooldown_status()
+            if hasattr(proc_registry, "cooldown_status")
+            else []
+        )
+        return JSONResponse(
+            {"ok": True, "cleared": cleared, "gpu_cooldowns": remaining},
             status_code=200,
         )
 

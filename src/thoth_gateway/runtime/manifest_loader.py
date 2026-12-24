@@ -64,6 +64,14 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
         settings["idle_ttl_seconds"] = float(raw["idle_ttl_seconds"])
     if isinstance(raw.get("hooks"), dict):
         settings["hooks"] = raw["hooks"]
+    if raw.get("vram_admission") is not None:
+        settings["vram_admission"] = str(raw["vram_admission"])
+    if raw.get("vram_safety_margin_mib") is not None:
+        settings["vram_safety_margin_mib"] = raw["vram_safety_margin_mib"]
+    if raw.get("workstation_envelope") is not None:
+        settings["workstation_envelope"] = str(raw["workstation_envelope"])
+    if isinstance(raw.get("vram_estimates"), dict):
+        settings["vram_estimates"] = dict(raw["vram_estimates"])
     models_raw = raw.get("models")
     if not models_raw:
         return settings, []
@@ -168,6 +176,7 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
             argv=argv[1:],
             cwd=entry.cwd,
             env=EnvSpec(set=env),
+            health_path=entry.health_path or None,
         )
         upstream_url = f"http://{host}:{port}"
         return spec, upstream_url, None

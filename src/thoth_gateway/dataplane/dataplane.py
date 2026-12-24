@@ -1473,6 +1473,23 @@ class StudioDataPlane:
                         "engine": row.get("engine") or "llama_cpp",
                     }
                 )
+            cooldowns = (
+                self.registry.cooldown_status()
+                if hasattr(self.registry, "cooldown_status")
+                else []
+            )
+            vram_obj = getattr(self.registry, "vram", None)
+            vram_payload: dict[str, Any] = {"devices": []}
+            if vram_obj is not None and hasattr(vram_obj, "snapshot"):
+                snap = vram_obj.snapshot()
+                probe = snap.get("probe") or {}
+                vram_payload = {
+                    "mode": snap.get("mode"),
+                    "workstation_envelope": snap.get("workstation_envelope"),
+                    "amd_margin_mib": snap.get("amd_margin_mib"),
+                    "nvidia_margin_mib": snap.get("nvidia_margin_mib"),
+                    "devices": list(probe.get("devices") or []),
+                }
             await _json_response(
                 send,
                 200,
@@ -1480,7 +1497,8 @@ class StudioDataPlane:
                     "ok": True,
                     "thoth_online": True,
                     "active_models": active_models,
-                    "vram": {"devices": []},
+                    "vram": vram_payload,
+                    "gpu_cooldowns": cooldowns,
                 },
                 origin=origin,
             )
@@ -1603,13 +1621,16 @@ class StudioDataPlane:
         try:
             generation = await self.registry.acquire(resolved.model_id)
         except Exception as exc:
-            status = 422 if "exceeds" in str(exc) and "VRAM limit" in str(exc) else 502
-            await _json_response(
-                send,
-                status,
-                {"ok": False, "error": f"failed to load model '{resolved.model_id}': {exc}"},
-                origin=origin,
-            )
+            from thoth_gateway.dataplane.registry import RegistryError
+
+            status, body, _code = RegistryError.response(exc)
+            if status == 502 and "exceeds" in str(exc) and "VRAM limit" in str(exc):
+                status = 422
+            if "ok" not in body:
+                body = {"ok": False, **body}
+            if status == 502 and body.get("error") == str(exc):
+                body["error"] = f"failed to load model '{resolved.model_id}': {exc}"
+            await _json_response(send, status, body, origin=origin)
             return True
         try:
             if ttl_override is not None and hasattr(generation, "ttl_seconds"):
@@ -1908,6 +1929,8 @@ class StudioDataPlane:
             return 504, 0, 0, 0
         except httpx.HTTPError as exc:
             trace["error"] = "upstream_connection_error"
+            if hasattr(self.registry, "inspect_generation_fault"):
+                self.registry.inspect_generation_fault(generation, hint=str(exc))
             await _json_response(send, 502, {"error": str(exc)}, origin=origin)
             return 502, 0, 0, 0
         response_started = False
@@ -1997,6 +2020,8 @@ class StudioDataPlane:
             return 504, output_bytes, observer.input_tokens, observer.output_tokens
         except httpx.HTTPError as exc:
             trace["error"] = "upstream_stream_error"
+            if hasattr(self.registry, "inspect_generation_fault"):
+                self.registry.inspect_generation_fault(generation, hint=str(exc))
             _sync_observer(trace, observer, usage_decoder)
             await _late_error(send, 502, str(exc), response_started)
             return 502, output_bytes, observer.input_tokens, observer.output_tokens

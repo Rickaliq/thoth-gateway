@@ -1,38 +1,46 @@
-"""GPU-aware admission for the native Studio proxy.
+"""GPU-aware admission for thoth-gateway (AMD DRM sysfs + NVIDIA SMI).
 
 A start that cannot fit is refused with a truthful reason before a process is
-spawned. The decision comes from the compiled LaunchSpec's device selection
-(``CUDA_VISIBLE_DEVICES``), never engine-id dispatch, and it never probes NVML
-on the event loop: the probe runs on the shared blocking pool, and a probe
-failure admits with an ``unknown`` decision instead of inventing a rejection.
+spawned. The decision comes from the compiled LaunchSpec's vendor-, backend-,
+and argv-aware device target (ROCm/HIP, Vulkan, CUDA), never blocking the event
+loop: probes run off-loop via ``asyncio.to_thread``, and a probe failure admits
+with an ``unknown`` decision (unless a protected-desktop safety guard rejects
+the launch separately).
 
-Estimate precedence (see :mod:`backend.proxy.studio.vram_estimates`):
+Estimate precedence (see :mod:`thoth_gateway.dataplane.vram_estimates`):
 
-1. ``settings`` override (high confidence)
+1. ``settings`` override (or manifest ``vram_estimate_mib``) (high confidence)
 2. last uncontended ready-time used-memory delta (medium confidence)
 3. model file-size weights-only lower bound (low confidence)
 4. ``unknown``
 
 ``enforce`` refuses only a known deficit from an override or an observation.
 Derived-only deficits warn, and unknown/probe failure admits. ``off`` is the
-default and performs no probe and records no decision, so the previous
-behavior is byte-compatible.
+class default and performs no probe and records no decision; standalone
+``thoth-gateway serve`` enables ``enforce`` by default.
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
+import shutil
+import subprocess
 import threading
 import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from logging import getLogger as get_logger
-from thoth_gateway.runtime.launch_spec import launch_device_selection
+from thoth_gateway.runtime.launch_spec import (
+    LaunchDeviceTarget,
+    launch_device_selection,
+    launch_device_target,
+)
 from thoth_gateway.dataplane.registry import RegistryError
 from thoth_gateway.dataplane.vram_estimates import (
     DEFAULT_SAFETY_MARGIN_MIB,
@@ -102,10 +110,166 @@ def _iso(timestamp: Optional[float] = None) -> str:
     return moment.isoformat()
 
 
-async def _default_probe() -> Mapping[str, Any]:
-    from backend.gpu_detector import probe_gpu_memory
+DEFAULT_DRM_ROOT = Path("/sys/class/drm")
 
-    return await probe_gpu_memory()
+
+def _read_int_sysfs(path: Path) -> Optional[int]:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        return int(text)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_str_sysfs(path: Path) -> Optional[str]:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        return text or None
+    except OSError:
+        return None
+
+
+def probe_amd_drm(drm_root: Path = DEFAULT_DRM_ROOT) -> List[Dict[str, Any]]:
+    """Read AMD GPU VRAM totals/usage directly from Linux DRM sysfs."""
+    root = Path(drm_root)
+    if not root.is_dir():
+        return []
+    seen: set[str] = set()
+    gpus: List[Dict[str, Any]] = []
+    vendor_index = 0
+    for dev in sorted(root.glob("card*/device")):
+        try:
+            resolved = dev.resolve()
+        except OSError:
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        vendor_hex = (_read_str_sysfs(resolved / "vendor") or "").lower()
+        if vendor_hex != "0x1002":
+            continue
+        total_bytes = _read_int_sysfs(resolved / "mem_info_vram_total")
+        used_bytes = _read_int_sysfs(resolved / "mem_info_vram_used")
+        if total_bytes is None or total_bytes <= 0 or used_bytes is None:
+            continue
+        total_mib = max(0, total_bytes // MIB)
+        used_mib = max(0, used_bytes // MIB)
+        free_mib = max(0, total_mib - used_mib)
+        pci_slot = resolved.name
+        device_id = (_read_str_sysfs(resolved / "device") or "").lower()
+        busy_pct = _read_int_sysfs(resolved / "gpu_busy_percent")
+        card_name = dev.parent.name
+        name = f"AMD Radeon ({device_id})" if device_id else f"AMD GPU ({card_name})"
+        gpus.append(
+            {
+                "index": vendor_index,
+                "vendor_index": vendor_index,
+                "vendor": "amd",
+                "uuid": f"amd-{pci_slot}",
+                "pci_slot": pci_slot,
+                "device_id": device_id,
+                "card": card_name,
+                "name": name,
+                "total_mib": total_mib,
+                "used_mib": used_mib,
+                "free_mib": free_mib,
+                "gpu_busy_percent": busy_pct,
+                "drm_path": key,
+                "vram_used_path": str(resolved / "mem_info_vram_used"),
+            }
+        )
+        vendor_index += 1
+    return gpus
+
+
+def probe_nvidia_smi() -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Query NVIDIA GPU VRAM via ``nvidia-smi`` without external dependencies."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return [], None
+    try:
+        proc = subprocess.run(
+            [
+                smi,
+                "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return [], f"nvidia-smi failed: {type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return [], f"nvidia-smi exited {proc.returncode}: {detail[:200]}"
+    gpus: List[Dict[str, Any]] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6:
+            continue
+        try:
+            idx = int(parts[0])
+            total_mib = max(0, int(float(parts[3])))
+            used_mib = max(0, int(float(parts[4])))
+            free_mib = max(0, int(float(parts[5])))
+        except ValueError:
+            continue
+        gpus.append(
+            {
+                "index": idx,
+                "vendor_index": idx,
+                "vendor": "nvidia",
+                "uuid": parts[1],
+                "name": parts[2],
+                "total_mib": total_mib,
+                "used_mib": used_mib,
+                "free_mib": free_mib,
+            }
+        )
+    return gpus, None
+
+
+def probe_all_gpus(drm_root: Path = DEFAULT_DRM_ROOT) -> Dict[str, Any]:
+    """Probe AMD (DRM sysfs) and NVIDIA (nvidia-smi) GPUs into one normalized doc."""
+    amd_gpus = probe_amd_drm(drm_root)
+    nv_gpus, nv_err = probe_nvidia_smi()
+    combined: List[Dict[str, Any]] = []
+    next_idx = 0
+    for item in (*amd_gpus, *nv_gpus):
+        row = dict(item)
+        row.setdefault("vendor_index", row.get("index", next_idx))
+        row["index"] = next_idx
+        combined.append(row)
+        next_idx += 1
+    tools: List[str] = []
+    if amd_gpus:
+        tools.append("drm")
+    if nv_gpus or shutil.which("nvidia-smi"):
+        tools.append("nvidia-smi")
+    if amd_gpus and nv_gpus:
+        vendor: Optional[str] = "mixed"
+    elif amd_gpus:
+        vendor = "amd"
+    elif nv_gpus:
+        vendor = "nvidia"
+    else:
+        vendor = None
+    return {
+        "vendor": vendor,
+        "gpus": combined,
+        "tooling": "+".join(tools) if tools else "none",
+        "error": nv_err if (nv_err and not combined) else None,
+    }
+
+
+async def _default_probe() -> Mapping[str, Any]:
+    return await asyncio.to_thread(probe_all_gpus)
 
 
 class VramAdmission:
@@ -228,6 +392,9 @@ class VramAdmission:
             return {
                 "mode": self._mode,
                 "safety_margin_mib": self._margin,
+                "workstation_envelope": self._workstation_envelope,
+                "amd_margin_mib": self.effective_margin_mib("amd"),
+                "nvidia_margin_mib": self.effective_margin_mib("nvidia"),
                 "estimates_configured": dict(self._overrides),
                 "observed_estimates": observed,
                 "probe": dict(self._probe_state),
@@ -277,15 +444,6 @@ class VramAdmission:
         gpus = [dict(item) for item in probe.get("gpus") or [] if isinstance(item, Mapping)]
         if not gpus:
             return self._finish_without_devices(decision, probe)
-        vendor = str(probe.get("vendor") or "")
-        if vendor and vendor != "nvidia":
-            return self._finish(
-                decision,
-                "skipped",
-                f"GPU vendor {vendor!r} is not covered by VRAM admission "
-                "(NVIDIA only in this release).",
-                activity=None,
-            )
 
         selection = self._select_devices(spec, gpus)
         if selection.error == "cpu":
@@ -299,10 +457,12 @@ class VramAdmission:
                 token=self._make_token(decision, []),
             )
 
-        file_size = await self._file_size(model_id)
+        file_size, model_estimate_mib = await self._model_estimate_inputs(model_id)
         with self._lock:
             overrides = dict(self._overrides)
             observed = {name: dict(value) for name, value in self._observed.items()}
+        if model_estimate_mib is not None and model_id not in overrides:
+            overrides[model_id] = int(model_estimate_mib)
         estimate = resolve_estimate(
             model_id,
             overrides=overrides,
@@ -312,9 +472,10 @@ class VramAdmission:
         decision["estimate_mib"] = estimate.mib
         decision["estimate_source"] = estimate.source
 
-        devices, available = self._device_rows(selection.devices, self._margin)
+        devices, available, total_margin = self._device_rows(selection.devices)
         decision["devices"] = devices
         decision["available_mib"] = available
+        decision["safety_margin_mib"] = total_margin
 
         if not estimate.known:
             return self._finish(
@@ -337,7 +498,7 @@ class VramAdmission:
             )
         shortfall = (
             f"Estimate {estimate.mib} MiB ({estimate.source}) exceeds {available} MiB "
-            f"available after the {self._margin} MiB safety margin"
+            f"available after the {total_margin} MiB safety margin"
         )
         if estimate.derived_only:
             return self._finish(
@@ -425,22 +586,55 @@ class VramAdmission:
     # -- selection and arithmetic ---------------------------------------
 
     def _select_devices(self, spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
-        """Map the LaunchSpec's CUDA_VISIBLE_DEVICES onto probe devices."""
-        selection = launch_device_selection(spec)
-        if selection is None:
+        """Map the LaunchSpec's vendor/backend/argv device target onto probe devices."""
+        target: LaunchDeviceTarget = launch_device_target(spec)
+        if target.mode == "cpu":
             return _Selection([], "cpu", "CPU mode: the launch does not select a GPU.")
-        if selection == ("all",):
+
+        pool = list(gpus)
+        if target.vendor:
+            vendor_pool = [
+                item
+                for item in gpus
+                if str(item.get("vendor") or "").strip().lower() == target.vendor
+            ]
+            if not vendor_pool:
+                return _Selection(
+                    [],
+                    "unmappable",
+                    f"No {target.vendor} GPU is visible in the cached GPU inventory.",
+                )
+            pool = vendor_pool
+
+        if target.mode == "all":
+            if target.vendor:
+                return _Selection(
+                    pool,
+                    None,
+                    f"Inherit mode: every {target.vendor} GPU visible to the deployment.",
+                )
             return _Selection(
-                list(gpus), None, "Inherit mode: every GPU visible to the deployment."
+                pool, None, "Inherit mode: every GPU visible to the deployment."
             )
 
-        by_index = {int(item["index"]): item for item in gpus if item.get("index") is not None}
-        uuid_index = self._uuid_index_map(gpus)
+        selection = target.tokens or launch_device_selection(spec) or ()
+        by_vendor_index: Dict[int, Dict[str, Any]] = {}
+        by_index: Dict[int, Dict[str, Any]] = {}
+        for item in pool:
+            if item.get("vendor_index") is not None:
+                by_vendor_index[int(item["vendor_index"])] = item
+            if item.get("index") is not None:
+                by_index[int(item["index"])] = item
+        uuid_index = self._uuid_index_map(pool)
         selected: List[Dict[str, Any]] = []
         unmapped: List[str] = []
         for token in selection:
             if token.lstrip("-").isdigit():
-                device = by_index.get(int(token))
+                idx = int(token)
+                if target.vendor:
+                    device = by_vendor_index.get(idx) or by_index.get(idx)
+                else:
+                    device = by_index.get(idx) or by_vendor_index.get(idx)
             else:
                 index = uuid_index.get(token) or uuid_index.get(token.lower())
                 device = by_index.get(int(index)) if index is not None else None
@@ -461,43 +655,44 @@ class VramAdmission:
     @staticmethod
     def _uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
         mapping: Dict[str, int] = {}
-        rows: List[Any] = list(gpus)
-        try:
-            from backend.services.model_metadata import get_startup_gpu_list
-
-            inventory = get_startup_gpu_list() or {}
-            rows.extend(inventory.get("gpus") or [])
-        except Exception:  # noqa: BLE001 - inventory is an accelerator, not a dependency
-            pass
-        for item in rows:
+        for item in gpus:
             if not isinstance(item, Mapping):
                 continue
             uuid_value = item.get("uuid")
+            pci_slot = item.get("pci_slot")
             index = item.get("index")
-            if not uuid_value or index is None:
+            if index is None:
                 continue
             try:
-                mapping.setdefault(str(uuid_value), int(index))
-                mapping.setdefault(str(uuid_value).lower(), int(index))
+                idx = int(index)
+                for key in (uuid_value, pci_slot):
+                    if key:
+                        mapping.setdefault(str(key), idx)
+                        mapping.setdefault(str(key).lower(), idx)
             except (TypeError, ValueError):
                 continue
         return mapping
 
     def _device_rows(
-        self, devices: List[Dict[str, Any]], margin: int
-    ) -> Tuple[List[Dict[str, Any]], int]:
+        self, devices: List[Dict[str, Any]]
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
         reserved = self._reserved_by_device()
         rows: List[Dict[str, Any]] = []
         available = 0
+        total_margin = 0
         for device in devices:
             index = int(device.get("index") or 0)
+            vendor = str(device.get("vendor") or "").strip().lower() or None
+            margin = self.effective_margin_mib(vendor)
             free_mib = max(0, int(device.get("free_mib") or 0))
             reserved_mib = int(reserved.get(index, 0.0))
             usable = max(0, free_mib - margin - reserved_mib)
             available += usable
+            total_margin += margin
             rows.append(
                 {
                     "index": index,
+                    "vendor": vendor or "unknown",
                     "uuid": str(device.get("uuid") or ""),
                     "name": str(device.get("name") or ""),
                     "total_mib": int(device.get("total_mib") or 0),
@@ -508,7 +703,7 @@ class VramAdmission:
                     "available_mib": usable,
                 }
             )
-        return rows, int(available)
+        return rows, int(available), int(total_margin)
 
     def _reserved_by_device(self) -> Dict[int, float]:
         """Split each in-flight reservation evenly across its device set.
@@ -586,7 +781,7 @@ class VramAdmission:
             return self._finish(
                 decision,
                 "skipped",
-                "No NVIDIA GPU is present; VRAM admission is skipped (NVIDIA only in this release).",
+                "No supported GPU is present; VRAM admission is skipped.",
                 activity=None,
             )
         return self._finish(
@@ -644,17 +839,31 @@ class VramAdmission:
             ],
         }
 
-    async def _file_size(self, model_id: str) -> Any:
+    async def _model_estimate_inputs(self, model_id: str) -> Tuple[Any, Optional[int]]:
         if self._model_info is None or not model_id:
-            return None
+            return None, None
         try:
             row = await self._model_info(model_id)
         except Exception:  # noqa: BLE001 - a lookup failure means an unknown estimate
-            logger.debug("Could not resolve model size for %s", model_id, exc_info=True)
-            return None
+            logger.debug("Could not resolve model info for %s", model_id, exc_info=True)
+            return None, None
         if not isinstance(row, Mapping):
-            return None
-        return row.get("file_size")
+            return None, None
+        file_size = row.get("file_size")
+        raw_est = row.get("vram_estimate_mib")
+        est_mib: Optional[int] = None
+        if raw_est is not None and not isinstance(raw_est, bool):
+            try:
+                parsed = int(raw_est)
+                if parsed > 0:
+                    est_mib = parsed
+            except (TypeError, ValueError):
+                est_mib = None
+        return file_size, est_mib
+
+    async def _file_size(self, model_id: str) -> Any:
+        file_size, _ = await self._model_estimate_inputs(model_id)
+        return file_size
 
     # -- probe -----------------------------------------------------------
 
