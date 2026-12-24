@@ -1,0 +1,17 @@
+[Unit]
+Description=0-thoth local AI model-serving gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/rick/Documents/0-mega-workspace/projects/0-thoth
+Environment=PYTHONPATH=/home/rick/Documents/0-mega-workspace/projects/0-thoth/src
+Environment=THOTH_VRAM_ADMISSION=enforce
+Environment=THOTH_WORKSTATION_ENVELOPE=work
+ExecStart=/home/rick/Documents/0-mega-workspace/projects/0-thoth/.venv/bin/python -m thoth_gateway.cli serve --config /home/rick/Documents/0-mega-workspace/projects/0-thoth/thoth.yaml --port 18380
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
