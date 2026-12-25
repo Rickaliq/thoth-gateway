@@ -586,3 +586,132 @@ def test_registry_vram_property_and_error_propagation_routes() -> None:
     assert r_hud.status_code == 200
     assert "gpu_cooldowns" in r_hud.json()
     assert r_hud.json()["vram"]["workstation_envelope"] == "work"
+
+
+def test_admit_launch_evicts_lru_idle_same_gpu_and_respects_guards() -> None:
+    import time
+    from thoth_gateway.dataplane.vram import VramAdmissionError
+
+    async def _noop_factory(model_id: str):
+        raise AssertionError("unused")
+
+    stopped: list[str] = []
+    admit_calls = 0
+
+    class _FakeAdmission:
+        async def admit(self, spec: LaunchSpec):
+            nonlocal admit_calls
+            admit_calls += 1
+            if "idle-amd-old" not in stopped:
+                raise VramAdmissionError(
+                    {
+                        "decision": "rejected",
+                        "model": spec.model_id,
+                        "deficit_mib": 11000,
+                        "available_mib": 1500,
+                        "estimate_mib": 12500,
+                        "safety_margin_mib": 2560,
+                        "devices": [{"vendor": "amd", "index": 0}],
+                        "reason": "insufficient vram",
+                    }
+                )
+            return {"token": "ok"}
+
+        def release(self, token):
+            pass
+
+    reg = ProcessRegistry(_noop_factory, admission=_FakeAdmission())
+
+    async def _fake_stop(model_id: str) -> bool:
+        stopped.append(model_id)
+        reg._active.pop(model_id, None)
+        return True
+
+    reg.stop = _fake_stop  # type: ignore[method-assign]
+
+    now = time.monotonic()
+    fake_proc = SimpleNamespace(pid=1, poll=lambda: None, returncode=None)
+    # Must NOT evict: different GPU, always_resident, inflight>0, or active lease.
+    reg._active["idle-nvidia"] = Generation(
+        model_id="idle-nvidia", revision="r", port=1, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="nvidia", last_used=now - 500,
+    )
+    reg._active["pinned-amd"] = Generation(
+        model_id="pinned-amd", revision="r", port=2, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", always_resident=True, last_used=now - 400,
+    )
+    reg._active["busy-amd"] = Generation(
+        model_id="busy-amd", revision="r", port=3, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", inflight=1, last_used=now - 300,
+    )
+    reg._active["leased-amd"] = Generation(
+        model_id="leased-amd", revision="r", port=4, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", lease_expires_at=now + 60.0, last_used=now - 250,
+    )
+    # Eligible LRU idle models on AMD:
+    reg._active["idle-amd-old"] = Generation(
+        model_id="idle-amd-old", revision="r", port=5, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", last_used=now - 200,
+    )
+    reg._active["idle-amd-new"] = Generation(
+        model_id="idle-amd-new", revision="r", port=6, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", last_used=now - 10,
+    )
+
+    rocm_spec = _spec(
+        model_id="muse-glimmer",
+        engine_id="llama_rocm_rdna_boosts",
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "3840"],
+        env_set={"HIP_VISIBLE_DEVICES": "0"},
+    )
+    token = asyncio.run(reg._admit_launch_with_eviction("muse-glimmer", rocm_spec))
+    assert token == {"token": "ok"}
+    assert stopped == ["idle-amd-old"]
+    assert admit_calls == 2
+    assert "idle-nvidia" in reg._active
+    assert "pinned-amd" in reg._active
+    assert "busy-amd" in reg._active
+    assert "leased-amd" in reg._active
+    assert "idle-amd-new" in reg._active
+    assert any(
+        a.value["type"] == "vram_eviction" and a.value["evicted_model"] == "idle-amd-old"
+        for a in reg.activities
+    )
+
+
+def test_admit_launch_eviction_fails_closed_when_nothing_evictable() -> None:
+    import time
+    from thoth_gateway.dataplane.vram import VramAdmissionError
+
+    async def _noop_factory(model_id: str):
+        raise AssertionError("unused")
+
+    class _AlwaysReject:
+        async def admit(self, spec: LaunchSpec):
+            raise VramAdmissionError(
+                {
+                    "decision": "rejected",
+                    "model": spec.model_id,
+                    "deficit_mib": 5000,
+                    "available_mib": 1000,
+                    "estimate_mib": 6000,
+                    "safety_margin_mib": 2560,
+                    "devices": [{"vendor": "amd", "index": 0}],
+                    "reason": "still full",
+                }
+            )
+
+    reg = ProcessRegistry(_noop_factory, admission=_AlwaysReject())
+    fake_proc = SimpleNamespace(pid=2, poll=lambda: None, returncode=None)
+    reg._active["busy-amd"] = Generation(
+        model_id="busy-amd", revision="r", port=1, process=fake_proc,  # type: ignore[arg-type]
+        gpu_cooldown_key="amd", inflight=1, last_used=time.monotonic() - 100,
+    )
+    rocm_spec = _spec(
+        model_id="muse-glimmer",
+        engine_id="llama_rocm_rdna_boosts",
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "3840"],
+        env_set={"HIP_VISIBLE_DEVICES": "0"},
+    )
+    with pytest.raises(VramAdmissionError):
+        asyncio.run(reg._admit_launch_with_eviction("muse-glimmer", rocm_spec))

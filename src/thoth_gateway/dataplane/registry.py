@@ -1331,7 +1331,7 @@ class ProcessRegistry:
             if target_gpu:
                 _apply_gpu_target_to_spec(spec, target_gpu)
             self._ensure_capacity(model_id)
-            admission_token = await self._admit_launch(spec)
+            admission_token = await self._admit_launch_with_eviction(model_id, spec)
             try:
                 replacement = await self._start(
                     spec, revision, artifact_dir, admission_token=admission_token
@@ -1771,6 +1771,112 @@ class ProcessRegistry:
     def _record_admission_activity(self, kind: str, payload: Mapping[str, Any]) -> None:
         """Append a VRAM admission activity to the same ring as lifecycle events."""
         self.activities.append({"type": kind, **dict(payload), "timestamp": time.time()})
+
+    def _eviction_candidates(
+        self,
+        target_model_id: str,
+        target_vendor: Optional[str],
+    ) -> list[tuple[str, Generation]]:
+        """Return idle, unpinned, same-GPU active models ordered LRU-first."""
+        now = time.monotonic()
+        candidates: list[tuple[str, Generation]] = []
+        for mid, gen in self._active.items():
+            if mid == target_model_id or gen.draining or gen.inflight > 0:
+                continue
+            if gen.always_resident or mid in self._always_resident_models:
+                continue
+            if gen.lease_expires_at is not None and now < gen.lease_expires_at:
+                continue
+            if target_vendor is not None:
+                cand_vendor = gen.gpu_cooldown_key
+                if cand_vendor is None and isinstance(gen.vram, dict):
+                    devs = gen.vram.get("devices") or []
+                    vendors = {
+                        str(d.get("vendor")).strip().lower()
+                        for d in devs
+                        if isinstance(d, dict) and d.get("vendor")
+                    }
+                    if len(vendors) == 1:
+                        cand_vendor = next(iter(vendors))
+                if cand_vendor != target_vendor:
+                    continue
+            candidates.append((mid, gen))
+        candidates.sort(key=lambda item: item[1].last_used)
+        return candidates
+
+    async def _admit_launch_with_eviction(
+        self,
+        model_id: str,
+        spec: LaunchSpec,
+    ) -> Optional[Any]:
+        """Admit *spec*, evicting LRU idle models on the same GPU if VRAM is tight."""
+        from thoth_gateway.dataplane.vram import VramAdmissionError
+
+        try:
+            return await self._admit_launch(spec)
+        except VramAdmissionError as exc:
+            last_exc = exc
+
+        target_vendor = _cooldown_key_for_spec(spec)
+        if target_vendor is None:
+            devs = last_exc.decision.get("devices") if isinstance(last_exc.decision, dict) else None
+            if isinstance(devs, list):
+                vendors = {
+                    str(d.get("vendor")).strip().lower()
+                    for d in devs
+                    if isinstance(d, dict) and d.get("vendor")
+                }
+                if len(vendors) == 1:
+                    target_vendor = next(iter(vendors))
+
+        tried: set[str] = set()
+        evicted_any = False
+        while True:
+            candidates = [
+                (mid, gen)
+                for mid, gen in self._eviction_candidates(model_id, target_vendor)
+                if mid not in tried
+            ]
+            if not candidates:
+                break
+            cand_id, _ = candidates[0]
+            tried.add(cand_id)
+            detail = last_exc.decision if isinstance(last_exc.decision, dict) else {}
+            self._record_admission_activity(
+                "vram_eviction",
+                {
+                    "evicted_model": cand_id,
+                    "requested_model": model_id,
+                    "vendor": target_vendor,
+                    "deficit_mib": detail.get("deficit_mib"),
+                },
+            )
+            logger.info(
+                "VRAM pressure for model=%s (vendor=%s, deficit_mib=%s); evicting idle model=%s",
+                model_id,
+                target_vendor,
+                detail.get("deficit_mib"),
+                cand_id,
+            )
+            stopped = await self.stop(cand_id)
+            if not stopped:
+                continue
+            evicted_any = True
+            try:
+                return await self._admit_launch(spec)
+            except VramAdmissionError as exc:
+                last_exc = exc
+
+        if evicted_any:
+            # Allow brief driver/DRM VRAM reclaim lag after terminating a process.
+            settle_deadline = time.monotonic() + 1.5
+            while time.monotonic() < settle_deadline:
+                await asyncio.sleep(0.2)
+                try:
+                    return await self._admit_launch(spec)
+                except VramAdmissionError as exc:
+                    last_exc = exc
+        raise last_exc
 
     async def _admit_launch(self, spec: LaunchSpec) -> Optional[Any]:
         """Run cooldown, ROCm safety, and VRAM admission checks before spawning."""
