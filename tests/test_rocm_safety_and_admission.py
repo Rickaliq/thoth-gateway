@@ -170,6 +170,57 @@ def test_launch_device_target_and_selection_never_pool_mixed_vendors() -> None:
     assert launch_device_selection(_spec(engine_id="llama_cpp", env_set={"CUDA_VISIBLE_DEVICES": ""})) is None
 
 
+def test_vram_admission_respects_argv_fit_target_cap() -> None:
+    async def _probe():
+        return {
+            "vendor": "amd",
+            "tooling": "drm",
+            "gpus": [
+                {
+                    "index": 0,
+                    "vendor_index": 0,
+                    "vendor": "amd",
+                    "uuid": "amd-0000:2d:00.0",
+                    "name": "RX 6800",
+                    "total_mib": 16368,
+                    "used_mib": 877,
+                    "free_mib": 15491,
+                }
+            ],
+        }
+
+    async def _model_info(_model_id: str):
+        return {"vram_estimate_mib": 13066, "file_size": None}
+
+    vram = VramAdmission(model_info=_model_info, probe=_probe)
+    vram.apply_settings({"vram_admission": "enforce", "workstation_envelope": "work"})
+
+    # fit_target=2560 -> cap 13808 > 13066, so static 13066 > 12931 still rejects (409).
+    tight = _spec(
+        model_id="muse",
+        engine_id="llama_rocm_rdna_boosts",
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "2560"],
+        env_set={"HIP_VISIBLE_DEVICES": "0"},
+    )
+    with pytest.raises(VramAdmissionError):
+        asyncio.run(vram.admit(tight))
+
+    # fit_target=3584 -> cap 12784 <= 12931, admitted cleanly with +fit_target provenance!
+    safe = _spec(
+        model_id="muse",
+        engine_id="llama_rocm_rdna_boosts",
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "3584"],
+        env_set={"HIP_VISIBLE_DEVICES": "0"},
+    )
+    tok = asyncio.run(vram.admit(safe))
+    assert tok is not None
+    last = vram.snapshot()["last_admission"]
+    assert last["decision"] == "admitted"
+    assert last["estimate_mib"] == 12784
+    assert "fit_target:3584" in last["estimate_source"]
+    vram.release(tok)
+
+
 def test_vram_admission_mixed_vendor_per_device_margins() -> None:
     async def _probe():
         return {

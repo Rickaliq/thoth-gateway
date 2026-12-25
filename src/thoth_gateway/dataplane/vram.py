@@ -477,6 +477,26 @@ class VramAdmission:
         decision["available_mib"] = available
         decision["safety_margin_mib"] = total_margin
 
+        fit_target_mib = _extract_fit_target_mib(getattr(spec, "argv", None))
+        if (
+            fit_target_mib is not None
+            and estimate.known
+            and len(devices) == 1
+            and isinstance(devices[0].get("total_mib"), int)
+            and devices[0]["total_mib"] > 0
+        ):
+            fit_cap_mib = max(0, int(devices[0]["total_mib"]) - fit_target_mib)
+            if fit_cap_mib < int(estimate.mib):
+                from dataclasses import replace
+
+                estimate = replace(
+                    estimate,
+                    mib=fit_cap_mib,
+                    source=f"{estimate.source}+fit_target:{fit_target_mib}",
+                )
+                decision["estimate_mib"] = estimate.mib
+                decision["estimate_source"] = estimate.source
+
         if not estimate.known:
             return self._finish(
                 decision,
@@ -920,3 +940,39 @@ class VramAdmission:
             "error": error,
             "tooling": tooling,
         }
+
+
+def _extract_fit_target_mib(argv: Any) -> Optional[int]:
+    """Return ``--fit-target`` MiB from *argv* only when ``--fit on`` is also active."""
+    if not isinstance(argv, (list, tuple)):
+        return None
+    fit_on = False
+    target: Optional[int] = None
+    tokens = [str(x) for x in argv]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--fit" and i + 1 < len(tokens):
+            fit_on = tokens[i + 1].strip().lower() in {"on", "1", "true", "auto"}
+            i += 2
+            continue
+        if tok.startswith("--fit="):
+            fit_on = tok.split("=", 1)[1].strip().lower() in {"on", "1", "true", "auto"}
+            i += 1
+            continue
+        if tok == "--fit-target" and i + 1 < len(tokens):
+            try:
+                target = max(0, int(float(tokens[i + 1].strip())))
+            except ValueError:
+                target = None
+            i += 2
+            continue
+        if tok.startswith("--fit-target="):
+            try:
+                target = max(0, int(float(tok.split("=", 1)[1].strip())))
+            except ValueError:
+                target = None
+            i += 1
+            continue
+        i += 1
+    return target if (fit_on and target is not None) else None
