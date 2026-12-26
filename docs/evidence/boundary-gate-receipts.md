@@ -13,4 +13,4 @@
 6. `api-key-auth-gate`
 
 ## Verification
-- `python3 /home/rick/Documents/0-mega-workspace/projects/0-mega/scripts/contract_runner.py check --all` -> `0-thoth PASS`
+- `python3 scripts/contract_runner.py check --all` -> `0-thoth PASS`

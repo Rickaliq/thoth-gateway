@@ -5,12 +5,12 @@ Wants=network-online.target 0-harness-hook-bridge.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/rick/Documents/0-mega-workspace/projects/0-thoth
-Environment=PYTHONPATH=/home/rick/Documents/0-mega-workspace/projects/0-thoth/src
+WorkingDirectory=%h/Documents/0-mega-workspace/projects/0-thoth
+Environment=PYTHONPATH=%h/Documents/0-mega-workspace/projects/0-thoth/src
 Environment=THOTH_VRAM_ADMISSION=enforce
 Environment=THOTH_WORKSTATION_ENVELOPE=work
-Environment=THOTH_HOOKS_CONFIG=/home/rick/.config/thoth-gateway/thoth-hooks.yaml
-ExecStart=/home/rick/Documents/0-mega-workspace/projects/0-thoth/.venv/bin/python -m thoth_gateway.cli serve --config /home/rick/Documents/0-mega-workspace/projects/0-thoth/thoth.yaml --port 18380
+Environment=THOTH_HOOKS_CONFIG=%h/.config/thoth-gateway/thoth-hooks.yaml
+ExecStart=%h/Documents/0-mega-workspace/projects/0-thoth/.venv/bin/python -m thoth_gateway.cli serve --config %h/Documents/0-mega-workspace/projects/0-thoth/thoth.yaml --port 18380
 Restart=on-failure
 RestartSec=3
 
