@@ -502,3 +502,90 @@ async def test_pre_turn_projected_tools_updates_payload_without_mutating_caller(
     assert mod["tools"] == narrowed
     assert len(payload["tools"]) == 2
     await client.aclose()
+
+
+def test_interceptor_emits_x_thoth_harness_events_header() -> None:
+    import asyncio
+
+    dummy_dataplane = FastAPI()
+
+    @dummy_dataplane.post("/v1/chat/completions")
+    async def _chat(req: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "id": "chatcmpl-ev-1",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"limit":"5"}'}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+        )
+
+    async def _hook_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/pre":
+            return httpx.Response(
+                200,
+                json={
+                    "projected_tools": [{"type": "function", "function": {"name": "read_file"}}],
+                    "stripped_tools": ["bloat_a", "bloat_b"],
+                    "surface_mode": "narrow_native",
+                },
+            )
+        if request.url.path == "/tool":
+            return httpx.Response(
+                200,
+                json={
+                    "decision": "rewrite",
+                    "repairs": ["limit:str->int"],
+                    "truncated": True,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"limit":5}'}}
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    async def _run() -> dict[str, str]:
+        hook_client = httpx.AsyncClient(transport=httpx.MockTransport(_hook_handler))
+        try:
+            pipeline = TurnHookPipeline(
+                TurnHooksConfig(
+                    enabled=True,
+                    pre_turn_hooks=[HookConfig(type="http", url="http://hook.local/pre")],
+                    on_tool_calls=[HookConfig(type="http", url="http://hook.local/tool")],
+                ),
+                http_client=hook_client,
+            )
+            app = create_gateway_app(dataplane=dummy_dataplane, hook_pipeline=pipeline)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "demo-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+                    },
+                )
+                assert r.status_code == 200
+                return {k.lower(): v for k, v in r.headers.items()}
+        finally:
+            await hook_client.aclose()
+
+    hdrs = asyncio.run(_run())
+    assert "x-thoth-harness-events" in hdrs
+    ev = json.loads(hdrs["x-thoth-harness-events"])
+    assert ev["tools_stripped"] == 2
+    assert ev["surface_mode"] == "narrow_native"
+    assert ev["coerced_arg"] == 1
+    assert ev["output_truncated"] == 1

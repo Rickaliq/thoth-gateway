@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from thoth_gateway.hooks import TurnHookPipeline
+from thoth_gateway.hooks import LAST_HARNESS_EVENTS, TurnHookPipeline
 from thoth_gateway.layers import LAST_LAYER_PROVENANCE, LayerController, LayerSettings
 
 
@@ -110,6 +110,8 @@ def register_hook_interceptor(
             effective_settings: Optional[LayerSettings] = None
             prov_headers: dict[str, str] = {}
             token = None
+            ev_token = None
+            harness_events: dict[str, Any] = {}
 
             if layer_controller is not None:
                 try:
@@ -127,6 +129,8 @@ def register_hook_interceptor(
                 token = LAST_LAYER_PROVENANCE.set(
                     layer_controller.provenance_headers(effective_settings, preset_label)
                 )
+            if path == "/v1/chat/completions" and scope.get("method") == "POST":
+                ev_token = LAST_HARNESS_EVENTS.set(harness_events)
 
             async def _send_with_provenance(message: dict[str, Any]) -> None:
                 if prov_headers and message.get("type") == "http.response.start":
@@ -260,9 +264,15 @@ def register_hook_interceptor(
                     if k.lower() not in (b"content-length", b"transfer-encoding")
                 }
                 headers_dict.update(prov_headers)
+                if harness_events:
+                    headers_dict["x-thoth-harness-events"] = json.dumps(
+                        harness_events, separators=(",", ":"), sort_keys=True
+                    )
                 out = JSONResponse(updated, status_code=resp_status, headers=headers_dict)
                 await out(scope, receive, send)
             finally:
+                if ev_token is not None:
+                    LAST_HARNESS_EVENTS.reset(ev_token)
                 if token is not None:
                     LAST_LAYER_PROVENANCE.reset(token)
 

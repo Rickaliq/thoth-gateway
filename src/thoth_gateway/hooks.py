@@ -5,6 +5,7 @@ import asyncio
 import copy
 import json
 import shlex
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional, Union
 
@@ -14,6 +15,22 @@ from pydantic import BaseModel, Field, model_validator
 
 if TYPE_CHECKING:
     from thoth_gateway.layers import LayerSettings
+
+LAST_HARNESS_EVENTS: ContextVar[Optional[dict[str, Any]]] = ContextVar(
+    "thoth_last_harness_events",
+    default=None,
+)
+
+
+def _record_harness_event(key: str, value: Any = 1, *, increment: bool = True) -> None:
+    """Record a bounded harness friction/intervention count for the active request."""
+    bucket = LAST_HARNESS_EVENTS.get()
+    if bucket is None:
+        return
+    if increment and isinstance(value, (int, float)):
+        bucket[key] = int(bucket.get(key) or 0) + int(value)
+    else:
+        bucket[key] = value
 
 
 class HookConfig(BaseModel):
@@ -270,9 +287,14 @@ class TurnHookPipeline:
                         return current_payload, _block_response(f"pre-turn hook error: {exc}")
                     continue
                 if res.get("block"):
+                    _record_harness_event("pre_turn_blocks", 1)
                     return current_payload, _block_response(
                         str(res.get("reason") or "blocked by pre-turn hook")
                     )
+                if isinstance(res.get("stripped_tools"), list) and res["stripped_tools"]:
+                    _record_harness_event("tools_stripped", len(res["stripped_tools"]))
+                if res.get("surface_mode"):
+                    _record_harness_event("surface_mode", str(res["surface_mode"]), increment=False)
                 if isinstance(res.get("projected_tools"), list):
                     current_payload = copy.deepcopy(current_payload)
                     current_payload["tools"] = res["projected_tools"]
@@ -298,8 +320,17 @@ class TurnHookPipeline:
                 continue
             decision = str(res.get("decision") or "allow").lower()
             if decision == "deny":
+                err_cls = str(res.get("error_class") or "").strip().lower()
+                if err_cls == "malformed_json":
+                    _record_harness_event("malformed_json", 1)
+                else:
+                    _record_harness_event("policy_denials", 1)
                 return "deny", [], str(res.get("reason") or "tool call denied by hook")
             if decision == "rewrite" and isinstance(res.get("tool_calls"), list):
+                repairs = res.get("repairs")
+                _record_harness_event("coerced_arg", len(repairs) if isinstance(repairs, list) and repairs else 1)
+                if res.get("truncated"):
+                    _record_harness_event("output_truncated", 1)
                 current = res["tool_calls"]
         return "allow", current, None
 
@@ -353,6 +384,9 @@ class TurnHookPipeline:
                 else:
                     msg["tool_calls"] = updated_calls
 
+        if choices and isinstance(choices[0], dict):
+            if str(choices[0].get("finish_reason") or "").strip().lower() == "length":
+                _record_harness_event("output_truncated", 1)
         if run_post_turn:
             self._fire_post_turn({"response": out, **meta})
         return out
