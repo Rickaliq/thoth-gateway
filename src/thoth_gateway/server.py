@@ -69,9 +69,19 @@ def create_gateway_app(
                 return
 
             path = str(scope.get("path") or "")
-            if path.startswith(("/v1/", "/api/admin/", "/api/roles/", "/api/models/")) or path in (
-                "/api/proxy",
-                "/api/runtime/lanes",
+            if (
+                path.startswith(("/v1/", "/api/admin/", "/api/roles/", "/api/models/", "/api/keys/"))
+                or path
+                in (
+                    "/api/proxy",
+                    "/api/runtime/lanes",
+                    "/api/runtime/hud",
+                    "/api/keys",
+                    "/api/models",
+                    "/unload",
+                    "/props",
+                    "/slots",
+                )
             ):
                 req_headers = {
                     k.decode("latin-1"): v.decode("latin-1")
@@ -313,7 +323,7 @@ def create_gateway_app(
                     try:
                         pass
                     finally:
-                        gen.inflight = max(0, int(gen.inflight) - 1)
+                        proc_registry.release(gen)
                 return JSONResponse(
                     {
                         "ok": True,
@@ -361,7 +371,7 @@ def create_gateway_app(
             try:
                 pass
             finally:
-                gen.inflight = max(0, int(gen.inflight) - 1)
+                proc_registry.release(gen)
         return JSONResponse(
             {
                 "ok": True,
@@ -501,11 +511,13 @@ def create_gateway_app(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
                 status_code=500,
             )
-        if bool(body.get("always_resident") or launch_spec.get("always_resident")) and hasattr(
-            proc_registry, "set_always_resident"
-        ):
-            proc_registry.set_always_resident(model_id, True)
-        gen.inflight = max(0, int(gen.inflight) - 1)
+        try:
+            if bool(body.get("always_resident") or launch_spec.get("always_resident")) and hasattr(
+                proc_registry, "set_always_resident"
+            ):
+                proc_registry.set_always_resident(model_id, True)
+        finally:
+            proc_registry.release(gen)
         return JSONResponse(
             {
                 "ok": True,

@@ -272,6 +272,31 @@ async def _default_probe() -> Mapping[str, Any]:
     return await asyncio.to_thread(probe_all_gpus)
 
 
+_HW_PROBE_LOCK = threading.Lock()
+_HW_PROBE_CACHE: Optional[Dict[str, Any]] = None
+_HW_PROBE_AT: float = 0.0
+
+
+def probe_all_gpus_cached(
+    *,
+    ttl_seconds: float = PROBE_TTL_SECONDS,
+    drm_root: Path = DEFAULT_DRM_ROOT,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """TTL-cached wrapper around ``probe_all_gpus`` for pre-spawn presence checks."""
+    global _HW_PROBE_CACHE, _HW_PROBE_AT
+    now = time.monotonic()
+    if not force:
+        with _HW_PROBE_LOCK:
+            if _HW_PROBE_CACHE is not None and (now - _HW_PROBE_AT) < ttl_seconds:
+                return dict(_HW_PROBE_CACHE)
+    result = probe_all_gpus(drm_root)
+    with _HW_PROBE_LOCK:
+        _HW_PROBE_CACHE = result
+        _HW_PROBE_AT = time.monotonic()
+    return dict(result)
+
+
 class VramAdmission:
     """Per-model VRAM estimates, reservations, probe state, and decisions.
 

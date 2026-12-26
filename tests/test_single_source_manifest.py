@@ -286,6 +286,7 @@ def test_omni_sensory_gtx1070_cuda0_provenance_headers_and_ensure_loaded(tmp_pat
         def __init__(self) -> None:
             self._always_resident_models = {"lfm3-omni-2b:no-think-precise"}
             self.acquired: list[str] = []
+            self.released: list[_FakeGen] = []
 
         def set_always_resident(self, model_id: str, enabled: bool = True) -> None:
             if enabled:
@@ -296,6 +297,10 @@ def test_omni_sensory_gtx1070_cuda0_provenance_headers_and_ensure_loaded(tmp_pat
         async def acquire(self, model_id: str):
             self.acquired.append(model_id)
             return _FakeGen()
+
+        def release(self, gen: _FakeGen) -> None:
+            gen.inflight = max(0, gen.inflight - 1)
+            self.released.append(gen)
 
     mp = ReloadableManifestProvider(manifest, initial_entries=entries)
     reg = _FakeRegistry()

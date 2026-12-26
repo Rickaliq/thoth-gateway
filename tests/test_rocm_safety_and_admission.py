@@ -432,7 +432,12 @@ def test_rocm_safety_guard_blocks_unsafe_launches_and_fails_closed() -> None:
         async def admit(self, spec):
             raise RuntimeError("probe exploded")
 
-    reg_fail_closed = ProcessRegistry(_noop_factory, admission=_BrokenAdmission())
+    def _fake_amd_probe():
+        return {"gpus": [{"index": 0, "vendor_index": 0, "vendor": "amd", "name": "RX 6800"}]}
+
+    reg_fail_closed = ProcessRegistry(
+        _noop_factory, admission=_BrokenAdmission(), hardware_probe=_fake_amd_probe
+    )
     safe_rocm = _spec(
         argv=["--device", "ROCm0", "--n-gpu-layers", "99", "--fit", "on", "--fit-target", "2560"],
         env_set={"HIP_VISIBLE_DEVICES": "0"},
@@ -620,7 +625,12 @@ def test_admit_launch_evicts_lru_idle_same_gpu_and_respects_guards() -> None:
         def release(self, token):
             pass
 
-    reg = ProcessRegistry(_noop_factory, admission=_FakeAdmission())
+    def _fake_amd_probe():
+        return {"gpus": [{"index": 0, "vendor_index": 0, "vendor": "amd", "name": "RX 6800"}]}
+
+    reg = ProcessRegistry(
+        _noop_factory, admission=_FakeAdmission(), hardware_probe=_fake_amd_probe
+    )
 
     async def _fake_stop(model_id: str) -> bool:
         stopped.append(model_id)
@@ -701,7 +711,12 @@ def test_admit_launch_eviction_fails_closed_when_nothing_evictable() -> None:
                 }
             )
 
-    reg = ProcessRegistry(_noop_factory, admission=_AlwaysReject())
+    def _fake_amd_probe():
+        return {"gpus": [{"index": 0, "vendor_index": 0, "vendor": "amd", "name": "RX 6800"}]}
+
+    reg = ProcessRegistry(
+        _noop_factory, admission=_AlwaysReject(), hardware_probe=_fake_amd_probe
+    )
     fake_proc = SimpleNamespace(pid=2, poll=lambda: None, returncode=None)
     reg._active["busy-amd"] = Generation(
         model_id="busy-amd", revision="r", port=1, process=fake_proc,  # type: ignore[arg-type]

@@ -94,6 +94,15 @@ ENGINE_CAPABILITIES: Mapping[str, EngineCapabilities] = {
         timing_semantics="n_decoded / generation time",
         notes=("Fork timing differs from mainline llama.cpp even for equal field names.",),
     ),
+    "ik_llama_cpp": EngineCapabilities(
+        engine="ik_llama_cpp",
+        family=LLAMA_FAMILY,
+        protocols=_LLAMA_PROTOCOLS,
+        count_adapter="llama_input_tokens",
+        native_timing=True,
+        timing_semantics="n_decoded / generation time",
+        notes=("Alias for ik_llama; fork timing differs from mainline llama.cpp even for equal field names.",),
+    ),
     "unsloth_llama": EngineCapabilities(
         engine="unsloth_llama",
         family=LLAMA_FAMILY,

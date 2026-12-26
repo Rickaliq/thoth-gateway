@@ -22,6 +22,7 @@ def _model_names(row: Mapping[str, Any]) -> set[str]:
     names.add(str(row.get("studio_model_id") or "").strip().lower())
     names.add(str(row.get("display_name") or "").strip().lower())
     names.update(str(alias).strip().lower() for alias in (row.get("aliases") or []))
+    names.update(str(alias).strip().lower() for alias in (row.get("routing_aliases") or []))
     return {name for name in names if name}
 
 
@@ -52,9 +53,18 @@ def openai_model(row: Mapping[str, Any], *, response_id: str = "") -> dict:
 def openai_model_list(rows: Iterable[Mapping[str, Any]]) -> dict:
     data = []
     for row in rows:
+        model_id = str(row.get("id") or "")
         data.append(openai_model(row))
-        for alias in row.get("aliases") or []:
-            data.append(openai_model(row, response_id=str(alias)))
+        seen: set[str] = {model_id} if model_id else set()
+        aliases = [
+            *(row.get("aliases") or []),
+            *(row.get("routing_aliases") or []),
+        ]
+        for alias in aliases:
+            alias_str = str(alias)
+            if alias_str and alias_str not in seen:
+                seen.add(alias_str)
+                data.append(openai_model(row, response_id=alias_str))
     return {"object": "list", "data": data}
 
 
@@ -223,6 +233,7 @@ def llama_props(row: Optional[Mapping[str, Any]]) -> dict:
             "version": APP_VERSION,
             "model": model,
         },
+        "source": "synthetic",
     }
 
 

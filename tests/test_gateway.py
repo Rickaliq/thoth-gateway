@@ -36,12 +36,18 @@ def test_key_lifecycle(tmp_path: Path) -> None:
     assert keys.verify_headers({"Authorization": f"Bearer {created['token']}"}) is True
     assert keys.verify_headers({"Authorization": "Bearer wrong"}) is False
 
-    rotated = client.post(f"/api/keys/{created['id']}/rotate").json()
+    # Once a key exists, /api/keys* requires bearer auth.
+    assert client.get("/api/keys").status_code == 401
+    auth = {"Authorization": f"Bearer {created['token']}"}
+
+    rotated = client.post(f"/api/keys/{created['id']}/rotate", headers=auth).json()
     assert rotated["token"] != created["token"]
     assert keys.verify_headers({"Authorization": f"Bearer {rotated['token']}"}) is True
 
-    deleted = client.delete(f"/api/keys/{created['id']}")
+    new_auth = {"Authorization": f"Bearer {rotated['token']}"}
+    deleted = client.delete(f"/api/keys/{created['id']}", headers=new_auth)
     assert deleted.status_code == 200
+    # No keys remain -> open local access restored.
     assert client.get("/api/keys").json()["keys"] == []
 
 

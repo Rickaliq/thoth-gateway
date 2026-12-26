@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import ctypes
+import inspect
 import math
 import os
 import re
@@ -128,6 +129,25 @@ class GpuCooldownError(RegistryError):
         if "retry_after" in self.detail and self.detail["retry_after"] is not None:
             body["retry_after"] = self.detail["retry_after"]
         return body
+
+
+class HardwareUnavailableError(RegistryError):
+    """A launch refused because the requested GPU or device index is absent."""
+
+    code = "HARDWARE_UNAVAILABLE"
+    http_status = 503
+
+    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+        self.detail: dict[str, Any] = dict(detail or {})
+        super().__init__(message)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": str(self),
+            "code": self.code,
+            "detail": dict(self.detail),
+        }
 
 
 DEFAULT_ROCM_PROTECTED_MARGIN_MIB = 2560
@@ -399,6 +419,38 @@ def _sanitize_captured_headers(headers: Any) -> tuple[dict[str, str], list[str]]
     return captured, redacted
 
 
+_SENSITIVE_ENV_TOKENS = frozenset(
+    {
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "credential",
+        "credentials",
+        "key",
+        "apikey",
+        "auth",
+        "bearer",
+        "cookie",
+        "private",
+    }
+)
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    tokens = [part.lower() for part in re.split(r"[^A-Za-z0-9]+", str(name or "")) if part]
+    return any(tok in _SENSITIVE_ENV_TOKENS for tok in tokens)
+
+
+def redact_runtime_env(values: Mapping[str, Any]) -> dict[str, str]:
+    """Return a copy of *values* with secret-bearing env vars redacted."""
+    return {
+        str(k): ("***" if _is_sensitive_env_name(str(k)) else str(v))
+        for k, v in values.items()
+    }
+
+
 def _capture_body_text(body: Any) -> tuple[Optional[str], bool]:
     if body is None or body == b"" or body == "":
         return None, False
@@ -465,11 +517,19 @@ class Generation:
     lease_expires_at: Optional[float] = None
     lease_owner: Optional[str] = None
     always_resident: bool = False
+    ttl_seconds: Optional[float] = None
     health_path: Optional[str] = None
     is_rocm: bool = False
     gpu_cooldown_key: Optional[str] = None
     vram_used_paths: list[str] = field(default_factory=list)
     vram_baseline_mib: Optional[int] = None
+    launched_argv: list[str] = field(default_factory=list)
+    launched_env: dict[str, str] = field(default_factory=dict)
+    launched_env_unset: list[str] = field(default_factory=list)
+    config_sha256: str = ""
+    hardware_id: str = ""
+    canonical_role_id: str = ""
+    device: str = ""
     _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
     _terminated: bool = False
     _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -503,6 +563,8 @@ class ProcessRegistry:
         vram_settle_timeout: float = DEFAULT_VRAM_SETTLE_TIMEOUT_SECONDS,
         rocm_terminate_cooldown: float = DEFAULT_ROCM_POST_TERMINATE_SLEEP_SECONDS,
         sigabrt_cooldown_seconds: float = DEFAULT_SIGABRT_COOLDOWN_SECONDS,
+        hardware_probe: Optional[Callable[[], Any]] = None,
+        device_lister: Optional[Callable[[LaunchSpec], Any]] = None,
     ) -> None:
         self._launch_factory = launch_factory
         self.readiness_timeout = readiness_timeout
@@ -545,6 +607,8 @@ class ProcessRegistry:
         self.vram_settle_timeout = max(0.0, float(vram_settle_timeout))
         self.rocm_terminate_cooldown = max(0.0, float(rocm_terminate_cooldown))
         self.sigabrt_cooldown_seconds = max(1.0, float(sigabrt_cooldown_seconds))
+        self._hardware_probe = hardware_probe
+        self._device_lister = device_lister
         # VRAM admission runs after the LaunchSpec is known and before any
         # process is spawned. It is optional so CPU-only and test registries are
         # unchanged; ``off`` is the manager's default.
@@ -667,6 +731,164 @@ class ProcessRegistry:
                     "timestamp": time.time(),
                 }
             )
+
+    async def _probe_live_gpus(self) -> Mapping[str, Any]:
+        if self._hardware_probe is not None:
+            res = self._hardware_probe()
+            return await res if inspect.isawaitable(res) else res
+        if self._admission is not None and callable(getattr(self._admission, "_probe", None)):
+            return await self._admission._probe()
+        from thoth_gateway.dataplane.vram import probe_all_gpus_cached
+
+        return await asyncio.to_thread(probe_all_gpus_cached)
+
+    async def _check_hardware_presence(self, spec: LaunchSpec) -> None:
+        """Fail closed before spawning when a requested GPU or device index is absent."""
+        target = launch_device_target(spec)
+        if target.mode == "cpu":
+            return
+        requires_gpu = target.vendor in ("amd", "nvidia") or target.backend in (
+            "vulkan",
+            "rocm",
+            "cuda",
+        )
+        if not requires_gpu:
+            return
+
+        probe = await self._probe_live_gpus()
+        gpus = [dict(item) for item in (probe.get("gpus") or []) if isinstance(item, Mapping)]
+        pool = gpus
+        if target.vendor:
+            pool = [
+                item
+                for item in gpus
+                if str(item.get("vendor") or "").strip().lower() == target.vendor
+            ]
+            if not pool:
+                detail = {
+                    "model": spec.model_id,
+                    "engine": spec.engine_id,
+                    "backend": target.backend,
+                    "vendor": target.vendor,
+                    "device": target.device_arg,
+                    "available_devices": [
+                        {
+                            "index": g.get("index"),
+                            "vendor_index": g.get("vendor_index"),
+                            "vendor": g.get("vendor"),
+                            "name": g.get("name"),
+                        }
+                        for g in gpus
+                    ],
+                    "probe_error": probe.get("error"),
+                }
+                msg = (
+                    f"Requested {target.vendor.upper()} GPU for model '{spec.model_id}' "
+                    f"(backend={target.backend}, device={target.device_arg or 'auto'}) is not available."
+                )
+                self.activities.append(
+                    {"type": "hardware_unavailable", **detail, "reason": msg, "timestamp": time.time()}
+                )
+                raise HardwareUnavailableError(msg, detail=detail)
+        elif target.backend == "vulkan" and not pool:
+            detail = {
+                "model": spec.model_id,
+                "engine": spec.engine_id,
+                "backend": target.backend,
+                "vendor": None,
+                "device": target.device_arg,
+                "available_devices": [],
+                "probe_error": probe.get("error"),
+            }
+            msg = (
+                f"Requested Vulkan device '{target.device_arg or 'auto'}' for model "
+                f"'{spec.model_id}' is not available (no GPUs detected)."
+            )
+            self.activities.append(
+                {"type": "hardware_unavailable", **detail, "reason": msg, "timestamp": time.time()}
+            )
+            raise HardwareUnavailableError(msg, detail=detail)
+
+        if target.mode == "explicit" and target.tokens:
+            by_vendor_index = {
+                int(item["vendor_index"]): item
+                for item in pool
+                if item.get("vendor_index") is not None
+            }
+            by_index = {
+                int(item["index"]): item
+                for item in pool
+                if item.get("index") is not None
+            }
+            identities = {
+                str(val).strip().lower()
+                for item in pool
+                for val in (item.get("uuid"), item.get("pci_slot"))
+                if val
+            }
+            missing: list[str] = []
+            for tok in target.tokens:
+                if tok.lstrip("-").isdigit():
+                    idx = int(tok)
+                    found = (
+                        by_vendor_index.get(idx)
+                        if target.vendor
+                        else by_index.get(idx) or by_vendor_index.get(idx)
+                    )
+                    if found is None:
+                        missing.append(tok)
+                elif tok.strip().lower() not in identities:
+                    missing.append(tok)
+            if missing:
+                detail = {
+                    "model": spec.model_id,
+                    "engine": spec.engine_id,
+                    "backend": target.backend,
+                    "vendor": target.vendor,
+                    "device": target.device_arg,
+                    "missing_devices": missing,
+                    "available_devices": [
+                        {
+                            "index": g.get("index"),
+                            "vendor_index": g.get("vendor_index"),
+                            "vendor": g.get("vendor"),
+                            "name": g.get("name"),
+                        }
+                        for g in pool
+                    ],
+                }
+                msg = (
+                    f"Requested device '{target.device_arg or ','.join(missing)}' for model "
+                    f"'{spec.model_id}' is not available (found {len(pool)} "
+                    f"{target.vendor or 'GPU'} device(s))."
+                )
+                self.activities.append(
+                    {"type": "hardware_unavailable", **detail, "reason": msg, "timestamp": time.time()}
+                )
+                raise HardwareUnavailableError(msg, detail=detail)
+
+        if self._device_lister is not None and target.device_arg:
+            listed_res = self._device_lister(spec)
+            listed = await listed_res if inspect.isawaitable(listed_res) else listed_res
+            if listed is not None:
+                norm_listed = {str(d).strip().lower() for d in listed if str(d).strip()}
+                if target.device_arg.strip().lower() not in norm_listed:
+                    detail = {
+                        "model": spec.model_id,
+                        "engine": spec.engine_id,
+                        "backend": target.backend,
+                        "vendor": target.vendor,
+                        "device": target.device_arg,
+                        "listed_devices": list(listed),
+                    }
+                    msg = (
+                        f"Requested device '{target.device_arg}' for model '{spec.model_id}' "
+                        f"is not reported by device list ({list(listed)})."
+                    )
+                    self.activities.append(
+                        {"type": "hardware_unavailable", **detail, "reason": msg, "timestamp": time.time()}
+                    )
+                    raise HardwareUnavailableError(msg, detail=detail)
 
     def _prune_expired_cooldowns(self) -> None:
         now = time.monotonic()
@@ -1040,6 +1262,11 @@ class ProcessRegistry:
             "port": item.port,
             "ready": ready,
             "state": state,
+            "ttl_seconds": item.ttl_seconds,
+            "device": item.device or None,
+            "config_sha256": item.config_sha256 or "",
+            "hardware_id": item.hardware_id or "",
+            "canonical_role_id": item.canonical_role_id or "",
             "exit_code": item.exit_code if item.exit_code is not None else exited,
             "failure_reason": item.failure_reason,
             "log_truncated_bytes": item.log_truncated_bytes,
@@ -1324,6 +1551,11 @@ class ProcessRegistry:
             if isinstance(override_doc, dict) and override_doc.get("executable"):
                 spec = LaunchSpec.from_document(override_doc)
                 revision = str((override or {}).get("config_sha256") or "override")
+                spec.config_sha256 = str((override or {}).get("config_sha256") or "")  # type: ignore[attr-defined]
+                if override_doc.get("hardware_id") and not getattr(spec, "hardware_id", ""):
+                    spec.hardware_id = str(override_doc.get("hardware_id") or "")  # type: ignore[attr-defined]
+                if override_doc.get("canonical_role_id") and not getattr(spec, "canonical_role_id", ""):
+                    spec.canonical_role_id = str(override_doc.get("canonical_role_id") or "")  # type: ignore[attr-defined]
                 artifact_dir = None
             else:
                 spec, revision, artifact_dir = await self._launch_factory(model_id)
@@ -1370,11 +1602,24 @@ class ProcessRegistry:
         if generation.inflight == 0:
             generation._drained.set()
         if self._lease_store is not None and generation.lease_expires_at is None:
-            is_resident = generation.always_resident or generation.model_id in self._always_resident_models
+            is_pinned = (
+                generation.always_resident
+                or generation.model_id in self._always_resident_models
+                or generation.ttl_seconds == 0
+            )
+            effective_ttl = (
+                None
+                if is_pinned
+                else (
+                    float(generation.ttl_seconds)
+                    if generation.ttl_seconds is not None and generation.ttl_seconds > 0
+                    else self.idle_ttl
+                )
+            )
             self._lease_store.update_lease(
                 generation.process.pid,
-                ttl_seconds=None if is_resident else self.idle_ttl,
-                clear_expiry=is_resident,
+                ttl_seconds=effective_ttl,
+                clear_expiry=is_pinned,
             )
 
     async def stop(self, model_id: str) -> bool:
@@ -1433,6 +1678,7 @@ class ProcessRegistry:
     ) -> Generation:
         self._check_gpu_cooldown(spec)
         self._check_rocm_safety(spec)
+        await self._check_hardware_presence(spec)
         target = launch_device_target(spec)
         vram_used_paths = _discover_amd_vram_used_paths() if target.is_rocm else []
         vram_baseline_mib = self._read_total_vram_used_mib(vram_used_paths) if vram_used_paths else None
@@ -1473,6 +1719,11 @@ class ProcessRegistry:
                 executable=spec.executable,
                 ttl_seconds=None if is_resident else self.idle_ttl,
             )
+        resolved_device = (
+            target.device_arg
+            or _infer_gpu_target_from_spec(spec)
+            or (f"{target.vendor}:{','.join(target.tokens)}" if target.vendor and target.tokens else (target.vendor or target.backend))
+        )
         generation = Generation(
             spec.model_id,
             revision,
@@ -1487,6 +1738,13 @@ class ProcessRegistry:
             gpu_cooldown_key=target.vendor if target.vendor in ("amd", "nvidia") else None,
             vram_used_paths=vram_used_paths,
             vram_baseline_mib=vram_baseline_mib,
+            launched_argv=[str(spec.executable), *[str(a) for a in argv]],
+            launched_env=redact_runtime_env(spec.env.set if spec.env and isinstance(spec.env.set, Mapping) else {}),
+            launched_env_unset=list(spec.env.unset if spec.env and spec.env.unset else ()),
+            config_sha256=str(getattr(spec, "config_sha256", "") or (revision if revision not in ("manifest", "override") else "")),
+            hardware_id=str(getattr(spec, "hardware_id", "") or ""),
+            canonical_role_id=str(getattr(spec, "canonical_role_id", "") or ""),
+            device=str(resolved_device or ""),
         )
         # A restarted build may expose a different optional counting route than
         # the previous process under the same nominal revision. Re-probe once.
@@ -1879,9 +2137,10 @@ class ProcessRegistry:
         raise last_exc
 
     async def _admit_launch(self, spec: LaunchSpec) -> Optional[Any]:
-        """Run cooldown, ROCm safety, and VRAM admission checks before spawning."""
+        """Run cooldown, ROCm safety, hardware presence, and VRAM admission checks before spawning."""
         self._check_gpu_cooldown(spec)
         self._check_rocm_safety(spec)
+        await self._check_hardware_presence(spec)
         if self._admission is None:
             return None
         admit = getattr(self._admission, "admit", None)
@@ -1891,7 +2150,7 @@ class ProcessRegistry:
 
         try:
             return await admit(spec)
-        except (VramAdmissionError, RocmSafetyError, GpuCooldownError):
+        except (VramAdmissionError, RocmSafetyError, GpuCooldownError, HardwareUnavailableError):
             raise
         except Exception as exc:  # noqa: BLE001 - fail closed on protected-desktop AMD
             if self._is_protected_desktop_amd(spec):
@@ -1933,7 +2192,10 @@ class ProcessRegistry:
         self._spawn_background(run())
 
     def _ensure_reaper(self) -> None:
-        if self.idle_ttl and (self._reaper is None or self._reaper.done()):
+        has_per_gen_ttl = any(
+            g.ttl_seconds is not None and g.ttl_seconds > 0 for g in self._active.values()
+        )
+        if (self.idle_ttl or has_per_gen_ttl) and (self._reaper is None or self._reaper.done()):
             self._reaper = asyncio.create_task(self._reap_idle())
 
     def _spawn_background(self, coroutine: Awaitable[None]) -> None:
@@ -2015,7 +2277,15 @@ class ProcessRegistry:
 
     async def _reap_idle(self) -> None:
         while not self._closed:
-            await asyncio.sleep(min(max(self.idle_ttl or 1.0, 0.1), 5.0))
+            per_gen_ttls = [
+                float(g.ttl_seconds)
+                for g in self._active.values()
+                if g.ttl_seconds is not None and g.ttl_seconds > 0
+            ]
+            poll_base = min(
+                [t for t in ([self.idle_ttl] if self.idle_ttl else []) + per_gen_ttls] or [1.0]
+            )
+            await asyncio.sleep(min(max(poll_base, 0.1), 5.0))
             now = time.monotonic()
             expired = []
             for model_id, generation in self._active.items():
@@ -2023,12 +2293,19 @@ class ProcessRegistry:
                     continue
                 if generation.always_resident or model_id in self._always_resident_models:
                     continue
+                if generation.ttl_seconds == 0:
+                    continue
                 if generation.lease_expires_at is not None:
                     if now < generation.lease_expires_at:
                         continue
                     generation.lease_expires_at = None
                     generation.lease_owner = None
-                if now - generation.last_used >= (self.idle_ttl or float("inf")):
+                effective_ttl = (
+                    float(generation.ttl_seconds)
+                    if generation.ttl_seconds is not None and generation.ttl_seconds > 0
+                    else (self.idle_ttl or float("inf"))
+                )
+                if now - generation.last_used >= effective_ttl:
                     expired.append(model_id)
             for model_id in expired:
                 await self.stop(model_id)

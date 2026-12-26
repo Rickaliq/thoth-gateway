@@ -12,11 +12,18 @@ class _FakeGen:
 
 
 class _FakeRegistry:
+    def __init__(self) -> None:
+        self.released: list[_FakeGen] = []
+
     def snapshot(self) -> list[dict]:
         return []
 
     async def ensure_spec(self, model_id: str, **kwargs):
         return _FakeGen(), True
+
+    def release(self, gen: _FakeGen) -> None:
+        gen.inflight = max(0, gen.inflight - 1)
+        self.released.append(gen)
 
 
 def test_validate_spec_and_ensure_spec_reject_malformed_payloads() -> None:

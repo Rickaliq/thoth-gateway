@@ -30,6 +30,7 @@ class ModelEntry:
     port: Optional[int] = None
     host: str = "127.0.0.1"
     env: Dict[str, str] = field(default_factory=dict)
+    env_unset: List[str] = field(default_factory=list)
     cwd: Optional[str] = None
     aliases: List[str] = field(default_factory=list)
     health_path: str = "/health"
@@ -90,8 +91,13 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
         if not item.get("cmd"):
             raise ValueError(f"Model '{item['id']}' is missing 'cmd'")
         raw_env = item.get("env") or {}
-        if isinstance(raw_env, dict) and ("set" in raw_env or "unset" in raw_env) and isinstance(raw_env.get("set", {}), dict):
+        env_unset: List[str] = []
+        if isinstance(raw_env, dict) and ("set" in raw_env or "unset" in raw_env) and isinstance(raw_env.get("set") or {}, dict):
+            raw_unset = raw_env.get("unset")
+            if raw_unset is not None and not isinstance(raw_unset, (list, tuple)):
+                raise ValueError(f"Model '{item['id']}' env.unset must be a list")
             env = {str(k): str(v) for k, v in (raw_env.get("set") or {}).items()}
+            env_unset = [str(k) for k in (raw_unset or []) if str(k).strip()]
         elif isinstance(raw_env, dict):
             env = {str(k): str(v) for k, v in raw_env.items()}
         else:
@@ -106,6 +112,7 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
                 port=int(port_val) if port_val is not None else None,
                 host=str(item.get("host", "127.0.0.1")),
                 env=env,
+                env_unset=env_unset,
                 cwd=str(item["cwd"]) if item.get("cwd") else None,
                 aliases=aliases,
                 health_path=str(item.get("health_path", "/health")),
@@ -175,11 +182,15 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
             executable=str(argv[0]),
             argv=argv[1:],
             cwd=entry.cwd,
-            env=EnvSpec(set=env),
+            env=EnvSpec(set=env, unset=list(entry.env_unset)),
             health_path=entry.health_path or None,
         )
-        upstream_url = f"http://{host}:{port}"
-        return spec, upstream_url, None
+        # Preserve entry metadata without mutating LaunchSpec.document() hashes.
+        spec.hardware_id = entry.hardware_id  # type: ignore[attr-defined]
+        spec.canonical_role_id = entry.canonical_role_id  # type: ignore[attr-defined]
+        spec.config_sha256 = entry.config_sha256  # type: ignore[attr-defined]
+        revision = entry.config_sha256 or "manifest"
+        return spec, revision, None
 
     return _launch
 
@@ -248,13 +259,20 @@ def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[
             "id": e.id,
             "object": "model",
             "owned_by": "thoth-gateway",
+            "engine": e.engine_id or "custom",
+            "engine_id": e.engine_id or "custom",
+            "hardware_id": e.hardware_id,
+            "canonical_role_id": e.canonical_role_id,
+            "config_sha256": e.config_sha256,
+            "always_resident": e.always_resident,
+            "aliases": list(e.aliases),
             "routing_aliases": list(e.aliases),
         }
         for e in entries
     ]
 
     def _catalog() -> List[Dict[str, Any]]:
-        return list(models)
+        return [dict(m) for m in models]
 
     return _catalog
 

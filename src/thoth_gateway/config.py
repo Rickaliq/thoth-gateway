@@ -10,6 +10,7 @@ DEFAULT_PORT = 18380
 VALID_ENGINE_IDS: frozenset[str] = frozenset({
     "llama_cpp",
     "ik_llama",
+    "ik_llama_cpp",
     "ik_llama_hip",
     "unsloth_llama",
     "unsloth_llama_rocm",
