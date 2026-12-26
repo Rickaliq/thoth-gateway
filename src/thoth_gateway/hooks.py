@@ -98,6 +98,45 @@ def _block_response(reason: str) -> dict[str, Any]:
     }
 
 
+def _extract_model_meta(
+    *,
+    payload: Optional[dict[str, Any]] = None,
+    response: Optional[dict[str, Any]] = None,
+    model_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, str]:
+    """Normalize model/hardware/session metadata forwarded to turn hooks."""
+    meta: dict[str, str] = {}
+    if isinstance(model_meta, dict):
+        for key in ("model_id", "hardware_profile", "conversation_id", "work_unit_id"):
+            val = str(model_meta.get(key) or "").strip()
+            if val:
+                meta[key] = val
+    if "model_id" not in meta:
+        for src in (payload, response):
+            if isinstance(src, dict) and src.get("model"):
+                meta["model_id"] = str(src["model"]).strip()
+                break
+    if "hardware_profile" not in meta and isinstance(payload, dict):
+        hw = payload.get("hardware_profile")
+        if not hw and isinstance(payload.get("metadata"), dict):
+            hw = payload["metadata"].get("hardware_profile")
+        if hw:
+            meta["hardware_profile"] = str(hw).strip()
+    if "conversation_id" not in meta and isinstance(payload, dict):
+        cid = payload.get("conversation_id")
+        if not cid and isinstance(payload.get("metadata"), dict):
+            cid = payload["metadata"].get("conversation_id")
+        if cid:
+            meta["conversation_id"] = str(cid).strip()
+    if "work_unit_id" not in meta and isinstance(payload, dict):
+        wu = payload.get("work_unit_id")
+        if not wu and isinstance(payload.get("metadata"), dict):
+            wu = payload["metadata"].get("work_unit_id")
+        if wu:
+            meta["work_unit_id"] = str(wu).strip()
+    return meta
+
+
 class TurnHookPipeline:
     """Executes static prefix injection, pre-turn hooks, tool-call hooks, and post-turn hooks."""
 
@@ -198,6 +237,7 @@ class TurnHookPipeline:
         self,
         payload: dict[str, Any],
         effective_settings: Optional[LayerSettings] = None,
+        model_meta: Optional[dict[str, Any]] = None,
     ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
         """Run static prefix injection and pre-turn hooks.
 
@@ -217,11 +257,14 @@ class TurnHookPipeline:
         suffixes: list[str] = []
         prefix = self._static_prefix if run_static else ""
         current_payload = self._inject_prefix_and_suffix(payload, prefix, [])
+        meta = _extract_model_meta(payload=current_payload, model_meta=model_meta)
 
         if run_pre:
             for hook in self.config.pre_turn_hooks:
                 try:
-                    res = await self._invoke_hook(hook, {"payload": current_payload})
+                    res = await self._invoke_hook(
+                        hook, {"payload": current_payload, **meta}
+                    )
                 except Exception as exc:
                     if hook.fail_closed:
                         return current_payload, _block_response(f"pre-turn hook error: {exc}")
@@ -230,6 +273,9 @@ class TurnHookPipeline:
                     return current_payload, _block_response(
                         str(res.get("reason") or "blocked by pre-turn hook")
                     )
+                if isinstance(res.get("projected_tools"), list):
+                    current_payload = copy.deepcopy(current_payload)
+                    current_payload["tools"] = res["projected_tools"]
                 if res.get("inject_suffix"):
                     suffixes.append(str(res["inject_suffix"]))
 
@@ -274,6 +320,7 @@ class TurnHookPipeline:
         self,
         response_data: dict[str, Any],
         effective_settings: Optional[LayerSettings] = None,
+        model_meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Inspect non-streaming LLM response, apply on_tool_calls hooks, and fire post_turn_hooks."""
         if effective_settings is not None:
@@ -288,13 +335,14 @@ class TurnHookPipeline:
             run_post_turn = True
 
         out = copy.deepcopy(response_data)
+        meta = _extract_model_meta(response=out, model_meta=model_meta)
         choices = out.get("choices") or []
         if run_tool_calls and choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             tool_calls = msg.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls and self.config.on_tool_calls:
                 decision, updated_calls, reason = await self._evaluate_tool_calls(
-                    tool_calls, {"response": out}
+                    tool_calls, {"response": out, **meta}
                 )
                 if decision == "deny":
                     msg.pop("tool_calls", None)
@@ -306,13 +354,14 @@ class TurnHookPipeline:
                     msg["tool_calls"] = updated_calls
 
         if run_post_turn:
-            self._fire_post_turn({"response": out})
+            self._fire_post_turn({"response": out, **meta})
         return out
 
     async def stream_with_hooks(
         self,
         sse_lines: AsyncIterator[bytes],
         effective_settings: Optional[LayerSettings] = None,
+        model_meta: Optional[dict[str, Any]] = None,
     ) -> AsyncIterator[bytes]:
         """Stream delta.content immediately; buffer delta.tool_calls until finish_reason."""
         if effective_settings is not None:
@@ -333,6 +382,7 @@ class TurnHookPipeline:
 
         buffered_tool_calls: dict[int, dict[str, Any]] = {}
         last_meta: dict[str, Any] = {}
+        stream_model_meta = _extract_model_meta(model_meta=model_meta)
 
         async for raw_line in sse_lines:
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -342,7 +392,10 @@ class TurnHookPipeline:
             data_str = line[6:].strip()
             if data_str == "[DONE]":
                 if run_post_turn:
-                    self._fire_post_turn({"stream_completed": True})
+                    merged_meta = _extract_model_meta(
+                        response=last_meta, model_meta=stream_model_meta
+                    )
+                    self._fire_post_turn({"stream_completed": True, **merged_meta})
                 yield raw_line
                 continue
             try:
@@ -388,8 +441,11 @@ class TurnHookPipeline:
             if finish_reason is not None and buffered_tool_calls:
                 assembled = [buffered_tool_calls[k] for k in sorted(buffered_tool_calls)]
                 buffered_tool_calls.clear()
+                merged_meta = _extract_model_meta(
+                    response=last_meta, model_meta=stream_model_meta
+                )
                 decision, updated_calls, reason = await self._evaluate_tool_calls(
-                    assembled, {"stream": True}
+                    assembled, {"stream": True, **merged_meta}
                 )
                 if decision == "deny":
                     deny_chunk = {

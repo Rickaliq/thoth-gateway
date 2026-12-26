@@ -45,6 +45,49 @@ def _merge_provenance_headers(
     return merged
 
 
+def _header_map(raw_headers: list[tuple[bytes, bytes]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in raw_headers:
+        out[k.decode("latin-1").lower()] = v.decode("latin-1").strip()
+    return out
+
+
+def _extract_request_model_meta(
+    payload: dict[str, Any], raw_headers: list[tuple[bytes, bytes]]
+) -> dict[str, str]:
+    headers = _header_map(raw_headers)
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    meta: dict[str, str] = {}
+    model_id = str(payload.get("model") or headers.get("x-thoth-model-id") or "").strip()
+    hw = str(
+        headers.get("x-thoth-hardware-profile")
+        or payload.get("hardware_profile")
+        or metadata.get("hardware_profile")
+        or ""
+    ).strip()
+    conv_id = str(
+        headers.get("x-thoth-conversation-id")
+        or payload.get("conversation_id")
+        or metadata.get("conversation_id")
+        or ""
+    ).strip()
+    wu_id = str(
+        headers.get("x-thoth-work-unit-id")
+        or payload.get("work_unit_id")
+        or metadata.get("work_unit_id")
+        or ""
+    ).strip()
+    if model_id:
+        meta["model_id"] = model_id
+    if hw:
+        meta["hardware_profile"] = hw
+    if conv_id:
+        meta["conversation_id"] = conv_id
+    if wu_id:
+        meta["work_unit_id"] = wu_id
+    return meta
+
+
 def register_hook_interceptor(
     app: FastAPI,
     hook_pipeline: Optional[TurnHookPipeline],
@@ -144,8 +187,11 @@ def register_hook_interceptor(
                     )
                     return
 
+                model_meta = _extract_request_model_meta(payload, list(scope.get("headers") or []))
                 modified_payload, early_block = await hook_pipeline.on_request(
-                    payload, effective_settings=effective_settings
+                    payload,
+                    effective_settings=effective_settings,
+                    model_meta=model_meta,
                 )
                 if early_block is not None:
                     resp = JSONResponse(early_block, status_code=200, headers=prov_headers)
@@ -172,6 +218,7 @@ def register_hook_interceptor(
                         send,
                         effective_settings=effective_settings,
                         prov_headers=prov_headers,
+                        model_meta=model_meta,
                     )
                     return
 
@@ -203,7 +250,9 @@ def register_hook_interceptor(
                     return
 
                 updated = await hook_pipeline.on_response(
-                    resp_data, effective_settings=effective_settings
+                    resp_data,
+                    effective_settings=effective_settings,
+                    model_meta=model_meta,
                 )
                 headers_dict = {
                     k.decode("latin-1"): v.decode("latin-1")
@@ -225,6 +274,7 @@ def register_hook_interceptor(
             *,
             effective_settings: Optional[LayerSettings],
             prov_headers: dict[str, str],
+            model_meta: Optional[dict[str, str]] = None,
         ) -> None:
             assert hook_pipeline is not None
             resp_status = 200
@@ -286,6 +336,7 @@ def register_hook_interceptor(
                     async for out_chunk in hook_pipeline.stream_with_hooks(
                         _iter_sse_lines(_iter_queue()),
                         effective_settings=effective_settings,
+                        model_meta=model_meta,
                     ):
                         if out_chunk:
                             await send(

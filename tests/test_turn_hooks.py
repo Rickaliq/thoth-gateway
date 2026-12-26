@@ -390,3 +390,115 @@ async def test_gateway_streaming_hooks_and_layer_controls() -> None:
             assert "thoth_requests_inflight 1" in r_metrics_after.text
     finally:
         await hook_client.aclose()
+
+
+def test_interceptor_forwards_model_and_hardware_metadata() -> None:
+    import asyncio
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append((request.url.path, body))
+        if request.url.path == "/tool":
+            return httpx.Response(200, json={"decision": "allow"})
+        return httpx.Response(200, json={})
+
+    dummy_dataplane = FastAPI()
+
+    @dummy_dataplane.post("/v1/chat/completions")
+    async def _chat(request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "id": "chatcmpl-meta",
+                "model": "studio-local-e86183abe55f70c7c6ff",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": '{"path": "README.md"}'},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+        )
+
+    async def _run() -> None:
+        hook_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        try:
+            pipeline = TurnHookPipeline(
+                TurnHooksConfig(
+                    enabled=True,
+                    pre_turn_hooks=[HookConfig(type="http", url="http://hook.local/pre")],
+                    on_tool_calls=[HookConfig(type="http", url="http://hook.local/tool")],
+                    post_turn_hooks=[HookConfig(type="http", url="http://hook.local/post")],
+                ),
+                http_client=hook_client,
+            )
+            app = create_gateway_app(dataplane=dummy_dataplane, hook_pipeline=pipeline)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    headers={
+                        "x-thoth-hardware-profile": "rx6800_vulkan1",
+                        "x-thoth-conversation-id": "conv-meta-1",
+                        "x-thoth-work-unit-id": "wu-meta-1",
+                    },
+                    json={
+                        "model": "studio-local-e86183abe55f70c7c6ff",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                assert r.status_code == 200
+                await asyncio.sleep(0.05)
+        finally:
+            await hook_client.aclose()
+
+    asyncio.run(_run())
+    by_path = {path: body for path, body in seen}
+    for path in ("/pre", "/tool", "/post"):
+        assert path in by_path
+        assert by_path[path]["model_id"] == "studio-local-e86183abe55f70c7c6ff"
+        assert by_path[path]["hardware_profile"] == "rx6800_vulkan1"
+        assert by_path[path]["conversation_id"] == "conv-meta-1"
+        assert by_path[path]["work_unit_id"] == "wu-meta-1"
+
+
+@pytest.mark.asyncio
+async def test_pre_turn_projected_tools_updates_payload_without_mutating_caller() -> None:
+    narrowed = [{"type": "function", "function": {"name": "read_file"}}]
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"projected_tools": narrowed})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    pipeline = TurnHookPipeline(
+        TurnHooksConfig(
+            enabled=True,
+            pre_turn_hooks=[HookConfig(type="http", url="http://hook.local/pre")],
+        ),
+        http_client=client,
+    )
+    payload = {
+        "model": "studio-local-e86183abe55f70c7c6ff",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "read_file"}},
+            {"type": "function", "function": {"name": "bloat_tool"}},
+        ],
+    }
+    mod, block = await pipeline.on_request(payload)
+    assert block is None
+    assert mod["tools"] == narrowed
+    assert len(payload["tools"]) == 2
+    await client.aclose()
