@@ -1,0 +1,645 @@
+"""Compatibility discovery routes and live engine inspection for StudioDataPlane."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Callable, Optional
+from urllib.parse import unquote
+
+import httpx
+
+from thoth_gateway.dataplane.compat import (
+    find_model,
+    llama_props,
+    lmstudio_models,
+    ollama_show,
+    ollama_tags,
+    openai_model,
+    openai_model_list,
+    version_payload,
+)
+from thoth_gateway.dataplane.http_helpers import (
+    BodyTooLarge,
+    ResolvedModel,
+    _is_strict_props,
+    _json_body,
+    _json_response,
+    _read_body,
+    _requested_model,
+    _strip_credential_pairs,
+)
+
+# Server-wide discovery routes common clients probe before they choose an
+# engine protocol. They are answered by Studio (or a running engine that owns
+# the route) instead of being resolved as an inference model.
+_COMPAT_DISCOVERY_PATHS = frozenset(
+    {"/version", "/props", "/v1/props", "/api/tags", "/api/v1/models"}
+)
+_COMPAT_MODEL_PREFIX = "/v1/models/"
+
+
+async def handle_compat_route(
+    dp: Any,
+    send: Callable,
+    receive: Callable,
+    scope: dict[str, Any],
+    method: str,
+    path: str,
+    origin: str,
+) -> bool:
+    """Answer server-wide discovery routes common clients probe.
+
+    These routes do not identify a model in their path. Studio renders them
+    from the catalog so a discovery probe never cold-starts an engine. The
+    two routes an engine may own (``/props`` and ``/version``) are first
+    forwarded to an already-running model; when that engine answers 404/405
+    or returns a non-JSON body the proxy synthesizes the compatibility
+    shape instead.
+    """
+    if path == "/api/show":
+        if method != "POST":
+            return False
+        try:
+            payload = _json_body(await _read_body(receive, 1_048_576))
+        except BodyTooLarge as exc:
+            await _json_response(send, 413, {"error": str(exc)}, origin=origin)
+            return True
+        rows = dp._permitted_catalog(scope.get("studio.identity") or {})
+        name = str(payload.get("name") or payload.get("model") or "").strip()
+        row = find_model(rows, name)
+        if row is None:
+            await _json_response(
+                send, 404, {"error": f"model '{name}' not found"}, origin=origin
+            )
+        else:
+            await _json_response(send, 200, ollama_show(row), origin=origin)
+        return True
+
+    if path.startswith(_COMPAT_MODEL_PREFIX):
+        if method not in ("GET", "HEAD"):
+            return False
+        requested = unquote(path[len(_COMPAT_MODEL_PREFIX) :]).strip("/")
+        rows = dp._permitted_catalog(scope.get("studio.identity") or {})
+        row = find_model(rows, requested)
+        if row is None:
+            await _json_response(
+                send,
+                404,
+                {
+                    "error": {
+                        "message": f"model '{requested}' not found",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "model_not_found",
+                    }
+                },
+                origin=origin,
+            )
+        else:
+            await _json_response(
+                send, 200, openai_model(row, response_id=requested), origin=origin
+            )
+        return True
+
+    if path == "/slots" and method in ("GET", "HEAD") and _is_strict_props(scope):
+        return await dp._handle_strict_slots(send, scope, method, origin)
+
+    if path not in _COMPAT_DISCOVERY_PATHS or method not in ("GET", "HEAD"):
+        return False
+
+    identity = scope.get("studio.identity") or {}
+    rows = dp._permitted_catalog(identity)
+    if path == "/api/tags":
+        await _json_response(send, 200, ollama_tags(rows), origin=origin)
+        return True
+    if path == "/api/v1/models":
+        running = {
+            str(item.get("model") or "")
+            for item in dp.registry.snapshot()
+            if item.get("state") == "ready"
+        }
+        await _json_response(send, 200, lmstudio_models(rows, running), origin=origin)
+        return True
+
+    if path == "/version":
+        row, _rows = await dp._compat_model(scope)
+        payload = await dp._compat_engine_json(method, path, row)
+        await _json_response(send, 200, payload or version_payload(), origin=origin)
+        return True
+    if path in ("/props", "/v1/props"):
+        strict = _is_strict_props(scope)
+        if strict:
+            target_id, _row, running_ids, reason = dp._select_live_compat_target(scope)
+            if reason == "ambiguous":
+                await _json_response(
+                    send,
+                    409,
+                    {
+                        "error": "Multiple models are running; specify ?model=<id> for strict /props.",
+                        "code": "ambiguous_model",
+                        "running": sorted(running_ids),
+                        "source": "unavailable",
+                    },
+                    origin=origin,
+                    extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+                )
+                return True
+            if not target_id or reason != "ok":
+                await _json_response(
+                    send,
+                    503,
+                    {
+                        "error": f"No ready engine available for /props ({reason}).",
+                        "code": "engine_not_ready",
+                        "model_id": target_id or None,
+                        "source": "unavailable",
+                    },
+                    origin=origin,
+                    extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+                )
+                return True
+            payload, err = await dp._query_engine_json(method, path, target_id, require_dict=True)
+            if payload is None and path == "/v1/props" and err == "upstream returned HTTP 404":
+                payload, err = await dp._query_engine_json(method, "/props", target_id, require_dict=True)
+            if payload is None:
+                await _json_response(
+                    send,
+                    503,
+                    {
+                        "error": err or f"Engine '{target_id}' did not return live /props.",
+                        "code": "upstream_props_error",
+                        "model_id": target_id,
+                        "source": "unavailable",
+                    },
+                    origin=origin,
+                    extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+                )
+                return True
+            live_payload = {**payload, "source": "live"}
+            await _json_response(
+                send,
+                200,
+                live_payload,
+                origin=origin,
+                extra_headers=[(b"x-thoth-props-source", b"live")],
+            )
+            return True
+
+        row, _rows = await dp._compat_model(scope)
+        payload = await dp._compat_engine_json(method, path, row)
+        if payload is None and path == "/v1/props":
+            payload = await dp._compat_engine_json(method, "/props", row)
+        if payload is not None:
+            live_payload = {**payload, "source": "live"}
+            await _json_response(
+                send,
+                200,
+                live_payload,
+                origin=origin,
+                extra_headers=[(b"x-thoth-props-source", b"live")],
+            )
+            return True
+        synthetic_payload = llama_props(row)
+        synthetic_payload["source"] = "synthetic"
+        await _json_response(
+            send,
+            200,
+            synthetic_payload,
+            origin=origin,
+            extra_headers=[(b"x-thoth-props-source", b"synthetic")],
+        )
+        return True
+    return False
+
+
+def select_live_compat_target(
+    dp: Any, scope: dict[str, Any]
+) -> tuple[Optional[str], Optional[dict], set[str], str]:
+    """Resolve an already-running model without spawning for strict /props or /slots."""
+    identity = scope.get("studio.identity") or {}
+    allowed = set(identity.get("models") or [])
+    rows = dp._permitted_catalog(identity)
+    running_items = [
+        item
+        for item in dp.registry.snapshot()
+        if item.get("state") not in ("failed", "stopped")
+        and item.get("model")
+        and (not allowed or str(item.get("model")) in allowed)
+    ]
+    running_ids = {str(item.get("model") or "") for item in running_items}
+    requested = _requested_model(scope, b"")
+    if requested:
+        row = find_model(rows, requested)
+        if row is not None:
+            target_id = str(row.get("id") or "")
+            return target_id, dict(row), running_ids, "ok" if target_id in running_ids else "not_ready"
+        if requested in running_ids:
+            return requested, None, running_ids, "ok"
+        # Try non-spawning alias resolution without leaking thread-local headers.
+        from thoth_gateway.runtime.dynamic_resolver import (
+            LAST_RESOLUTION_ERROR,
+            LAST_RESOLVED_PROVENANCE,
+        )
+
+        ptok = LAST_RESOLVED_PROVENANCE.set(None)
+        etok = LAST_RESOLUTION_ERROR.set(None)
+        try:
+            resolved = dp.resolve_model(requested)
+        except Exception:
+            resolved = None
+        finally:
+            LAST_RESOLUTION_ERROR.reset(etok)
+            LAST_RESOLVED_PROVENANCE.reset(ptok)
+        if resolved is not None and (not allowed or resolved.model_id in allowed):
+            target_id = resolved.model_id
+            row = find_model(rows, target_id)
+            return target_id, dict(row) if row else None, running_ids, (
+                "ok" if target_id in running_ids else "not_ready"
+            )
+        return requested, None, running_ids, "not_found"
+    if len(running_ids) == 1:
+        only_id = next(iter(running_ids))
+        row = find_model(rows, only_id)
+        return only_id, dict(row) if row else None, running_ids, "ok"
+    if len(running_ids) > 1:
+        return None, None, running_ids, "ambiguous"
+    return None, None, running_ids, "not_ready"
+
+
+async def query_engine_json(
+    dp: Any,
+    method: str,
+    path: str,
+    model_id: str,
+    *,
+    require_dict: bool = False,
+    timeout: float = 5.0,
+) -> tuple[Optional[Any], Optional[str]]:
+    """Query an already-ready engine for JSON; never cold-start."""
+    active_fn = getattr(dp.registry, "active", None)
+    generation = active_fn(model_id) if callable(active_fn) and model_id else None
+    if generation is None or not getattr(generation, "ready", False):
+        return None, f"engine '{model_id}' is not ready"
+    try:
+        response = await dp.client.request(
+            method,
+            generation.upstream + path,
+            headers={"accept": "application/json", "x-studio-model": model_id},
+            timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    if response.status_code != 200:
+        return None, f"upstream returned HTTP {response.status_code}"
+    if "json" not in response.headers.get("content-type", "").lower():
+        return None, "upstream returned non-JSON content-type"
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, "upstream returned invalid JSON"
+    if require_dict and not isinstance(payload, dict):
+        return None, "upstream returned non-object JSON"
+    if not isinstance(payload, (dict, list)):
+        return None, "upstream returned unsupported JSON value"
+    return payload, None
+
+
+async def handle_strict_slots(
+    dp: Any,
+    send: Callable,
+    scope: dict[str, Any],
+    method: str,
+    origin: str,
+) -> bool:
+    target_id, _row, running_ids, reason = dp._select_live_compat_target(scope)
+    if reason == "ambiguous":
+        await _json_response(
+            send,
+            409,
+            {
+                "error": "Multiple models are running; specify ?model=<id> for strict /slots.",
+                "code": "ambiguous_model",
+                "running": sorted(running_ids),
+                "source": "unavailable",
+            },
+            origin=origin,
+            extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+        )
+        return True
+    if not target_id or reason != "ok":
+        await _json_response(
+            send,
+            503,
+            {
+                "error": f"No ready engine available for /slots ({reason}).",
+                "code": "engine_not_ready",
+                "model_id": target_id or None,
+                "source": "unavailable",
+            },
+            origin=origin,
+            extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+        )
+        return True
+    query_pairs = [
+        pair
+        for pair in _strip_credential_pairs(scope.get("query_string", b"").decode("latin-1")).split("&")
+        if pair and pair.partition("=")[0].lower() not in ("strict", "model")
+    ]
+    upstream_path = "/slots" + (("?" + "&".join(query_pairs)) if query_pairs else "")
+    payload, err = await dp._query_engine_json(method, upstream_path, target_id, require_dict=False)
+    if payload is None:
+        await _json_response(
+            send,
+            503,
+            {
+                "error": err or f"Engine '{target_id}' did not return live /slots.",
+                "code": "upstream_slots_error",
+                "model_id": target_id,
+                "source": "unavailable",
+            },
+            origin=origin,
+            extra_headers=[(b"x-thoth-props-source", b"unavailable")],
+        )
+        return True
+    await _json_response(
+        send,
+        200,
+        payload,
+        origin=origin,
+        extra_headers=[(b"x-thoth-props-source", b"live")],
+    )
+    return True
+
+
+async def handle_runtime_config(
+    dp: Any,
+    send: Callable,
+    scope: dict[str, Any],
+    raw_model_id: str,
+    origin: str,
+) -> bool:
+    """Return live launched config + props/slots without ever spawning an engine."""
+    from thoth_gateway.dataplane.registry import redact_runtime_env
+    from thoth_gateway.runtime.dynamic_resolver import (
+        LAST_RESOLUTION_ERROR,
+        LAST_RESOLVED_PROVENANCE,
+    )
+
+    identity = scope.get("studio.identity") or {}
+    allowed = set(identity.get("models") or [])
+    rows = dp._permitted_catalog(identity)
+
+    canonical_id = raw_model_id
+    ptok = LAST_RESOLVED_PROVENANCE.set(None)
+    etok = LAST_RESOLUTION_ERROR.set(None)
+    try:
+        resolved = dp.resolve_model(raw_model_id)
+    except Exception:
+        resolved = None
+    finally:
+        LAST_RESOLUTION_ERROR.reset(etok)
+        LAST_RESOLVED_PROVENANCE.reset(ptok)
+
+    if resolved is not None and getattr(resolved, "model_id", None):
+        canonical_id = str(resolved.model_id)
+
+    row = find_model(rows, canonical_id) or find_model(rows, raw_model_id)
+    if row is not None and row.get("id"):
+        canonical_id = str(row["id"])
+
+    if allowed and canonical_id not in allowed:
+        await _json_response(
+            send,
+            403,
+            {"ok": False, "error": "Key is not permitted for this model."},
+            origin=origin,
+        )
+        return True
+
+    gen_fn = getattr(dp.registry, "generation", None)
+    active_fn = getattr(dp.registry, "active", None)
+    generation = (
+        gen_fn(canonical_id)
+        if callable(gen_fn)
+        else (active_fn(canonical_id) if callable(active_fn) else None)
+    )
+    spec_override = (
+        dp.registry.get_spec_override(canonical_id)
+        if hasattr(dp.registry, "get_spec_override")
+        else None
+    )
+
+    if generation is None and row is None and spec_override is None:
+        await _json_response(
+            send,
+            404,
+            {"ok": False, "error": f"model '{raw_model_id}' not found"},
+            origin=origin,
+        )
+        return True
+
+    described: dict[str, Any] = {}
+    if generation is not None and hasattr(dp.registry, "describe"):
+        described = dp.registry.describe(generation)
+    state = str(described.get("state") or ("ready" if (generation is not None and getattr(generation, "ready", False)) else "stopped"))
+    ready = bool(described.get("ready", generation is not None and getattr(generation, "ready", False)))
+    pid = described.get("pid") if generation is not None else None
+    port = described.get("port") if generation is not None else None
+
+    override_ls = (spec_override or {}).get("launch_spec") or {}
+    row_dict = dict(row) if row is not None else {}
+
+    argv = list(getattr(generation, "launched_argv", None) or []) if generation is not None else None
+    env_raw = dict(getattr(generation, "launched_env", None) or {}) if generation is not None else {}
+    env_redacted = redact_runtime_env(env_raw) if env_raw else {}
+    env_unset = list(getattr(generation, "launched_env_unset", None) or []) if generation is not None else []
+
+    revision = str(getattr(generation, "revision", "") or "") if generation is not None else ""
+    config_sha256 = str(
+        (getattr(generation, "config_sha256", "") if generation is not None else "")
+        or (spec_override or {}).get("config_sha256")
+        or row_dict.get("config_sha256")
+        or (revision if revision not in ("manifest", "override") else "")
+        or ""
+    )
+    engine_id = str(
+        (getattr(generation, "engine_id", "") if generation is not None else "")
+        or override_ls.get("engine_id")
+        or row_dict.get("engine_id")
+        or row_dict.get("engine")
+        or ""
+    )
+    hardware_id = str(
+        (getattr(generation, "hardware_id", "") if generation is not None else "")
+        or override_ls.get("hardware_id")
+        or row_dict.get("hardware_id")
+        or ""
+    )
+    canonical_role_id = str(
+        (getattr(generation, "canonical_role_id", "") if generation is not None else "")
+        or override_ls.get("canonical_role_id")
+        or row_dict.get("canonical_role_id")
+        or ""
+    )
+    device = (
+        (getattr(generation, "device", "") if generation is not None else "")
+        or (
+            dp.registry.get_active_gpu_target(canonical_id)
+            if hasattr(dp.registry, "get_active_gpu_target")
+            else ""
+        )
+        or None
+    )
+    ttl_seconds = getattr(generation, "ttl_seconds", None) if generation is not None else None
+
+    props_data: Optional[dict[str, Any]] = None
+    props_error: Optional[str] = None
+    slots_data: Optional[Any] = None
+    slots_error: Optional[str] = None
+    if ready and generation is not None:
+        raw_props, props_error = await dp._query_engine_json("GET", "/props", canonical_id, require_dict=True, timeout=3.0)
+        if raw_props is not None:
+            props_data = {**raw_props, "source": "live"}
+        slots_data, slots_error = await dp._query_engine_json("GET", "/slots", canonical_id, require_dict=False, timeout=3.0)
+    else:
+        props_error = f"engine_not_ready:{state}"
+        slots_error = f"engine_not_ready:{state}"
+
+    await _json_response(
+        send,
+        200,
+        {
+            "ok": True,
+            "model_id": canonical_id,
+            "state": state,
+            "ready": ready,
+            "pid": pid,
+            "port": port,
+            "argv": argv,
+            "env": env_redacted,
+            "env_unset": env_unset,
+            "config_sha256": config_sha256,
+            "revision": revision,
+            "device": device,
+            "engine_id": engine_id,
+            "hardware_id": hardware_id,
+            "canonical_role_id": canonical_role_id,
+            "ttl_seconds": ttl_seconds,
+            "props": props_data,
+            "props_error": props_error,
+            "slots": slots_data,
+            "slots_error": slots_error,
+        },
+        origin=origin,
+    )
+    return True
+
+
+def resolve_override_or_active(dp: Any, model_id: str) -> Optional[ResolvedModel]:
+    """Resolve a model from spec overrides or active registry state."""
+    spec_override = (
+        dp.registry.get_spec_override(model_id)
+        if hasattr(dp.registry, "get_spec_override")
+        else None
+    )
+    if isinstance(spec_override, dict) or dp.registry.active(model_id) is not None:
+        ls = (spec_override or {}).get("launch_spec") or {}
+        return ResolvedModel(
+            model_id=model_id,
+            routing_revision=str((spec_override or {}).get("config_sha256") or "override"),
+            engine_id=str(ls.get("engine_id") or "llama_cpp"),
+        )
+    return None
+
+
+async def compat_model(dp: Any, scope: dict[str, Any]) -> tuple[Optional[dict], list[dict]]:
+    """Select the model a model-less discovery route describes.
+
+    Explicit ``?model=`` wins, then the routing default, then the single
+    registered/running model. Ambiguous multi-model servers return ``None``
+    and render a server-wide payload.
+    """
+    rows = dp._permitted_catalog(scope.get("studio.identity") or {})
+    requested = _requested_model(scope, b"")
+    if requested:
+        return find_model(rows, requested), rows
+    if len(rows) == 1:
+        return rows[0], rows
+    resolved = None
+    try:
+        if dp.resolve_in_executor:
+            resolved = await asyncio.to_thread(dp.resolve_model, "")
+        else:
+            resolved = dp.resolve_model("")
+    except Exception:
+        resolved = None
+    if resolved is not None:
+        row = find_model(rows, resolved.model_id)
+        if row is not None:
+            return row, rows
+    running = {
+        str(item.get("model") or "")
+        for item in dp.registry.snapshot()
+        if item.get("state") not in ("failed", "stopped")
+    }
+    if len(running) == 1:
+        row = find_model(rows, next(iter(running)))
+        if row is not None:
+            return row, rows
+    return None, rows
+
+
+async def compat_engine_json(
+    dp: Any, method: str, path: str, row: Optional[dict]
+) -> Optional[dict]:
+    """Return a running engine's JSON answer for a model-less discovery route.
+
+    Only an already-ready generation is consulted. A discovery probe must
+    not load a model, and a failed/absent engine falls back to Studio's
+    synthesized compatibility payload.
+    """
+    if not row:
+        return None
+    model_id = str(row.get("id") or "")
+    active = getattr(dp.registry, "active", None)
+    generation = active(model_id) if active and model_id else None
+    if generation is None:
+        return None
+    try:
+        response = await dp.client.request(
+            method,
+            generation.upstream + path,
+            headers={"accept": "application/json", "x-studio-model": model_id},
+            timeout=5.0,
+        )
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    if "json" not in response.headers.get("content-type", "").lower():
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def permitted_catalog(dp: Any, identity: Optional[dict] = None) -> list[dict]:
+    rows = list(dp.catalog() if dp.catalog else [])
+    allowed = set((identity or {}).get("models") or [])
+    if not allowed:
+        return rows
+    permitted = set()
+    for row in rows:
+        model_id = str(row.get("id") or "")
+        if model_id in allowed:
+            permitted.add(model_id)
+            permitted.update(str(alias) for alias in (row.get("aliases") or []))
+    return [row for row in rows if str(row.get("id") or "") in permitted]
+
+
+def catalog_payload(dp: Any, identity: Optional[dict] = None) -> Optional[dict]:
+    if dp.catalog is None:
+        return None
+    return openai_model_list(dp._permitted_catalog(identity))

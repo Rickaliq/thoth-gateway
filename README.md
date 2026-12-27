@@ -17,7 +17,7 @@ Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and mea
   - Linux `PR_SET_PDEATHSIG` (`SIGTERM`) in `ProcessRegistry._start()` so child engines are signaled immediately if the gateway dies unexpectedly.
   - Clean shutdown teardown (`ProcessRegistry.close()` + `reconcile_orphans()`), automatic startup orphan cleanup, and `reap_dead_gateway_orphans()` for external watchdogs.
 - **Dynamic Role Resolution & Runtime Spec Provisioning**:
-  - Integrates with a `0-inference` control plane via `--resolver-url` (`DynamicModelResolver`) with `/api/roles/{role_id}/ensure-loaded` and `/api/admin/invalidate-cache`.
+  - Integrates with an external control plane via `--resolver-url` (`DynamicModelResolver`) with `/api/roles/{role_id}/ensure-loaded` and `/api/admin/invalidate-cache`.
   - Runtime spec validation and provisioning via `/api/admin/validate-spec` and `/api/admin/ensure-spec` (fail-loud validation, spec-override routing, boot-time sampling flag stripping).
 - **Workstation VRAM Envelopes & Admission**: Pre-flight memory estimation and GPU reservation tracking (`vram.py`, `vram_estimates.py`) with `workstation_envelope` margins (`idle`, `work`, `heavy`).
 - **Turn Hooks & Layer Controls**:
@@ -33,7 +33,7 @@ Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and mea
 ## Architecture
 
 ```text
-Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, 0-harness, etc.)
+Clients (OpenAI SDK, Goose, Hermes, OpenCode, Pi, agent orchestrators, etc.)
                         │
                         ▼
         http://127.0.0.1:18380  (thoth-gateway)
@@ -86,7 +86,7 @@ thoth-gateway doctor --config thoth.yaml
 thoth-gateway serve --config thoth.yaml --port 18380 --idle-ttl 300
 ```
 
-Or connect to a `0-inference` control plane with a fallback manifest and turn hooks (see [`hooks.example.yaml`](hooks.example.yaml)):
+Or connect to an external control plane with a fallback manifest and turn hooks (see [`hooks.example.yaml`](hooks.example.yaml)):
 
 ```bash
 thoth-gateway serve \
@@ -123,7 +123,7 @@ curl http://127.0.0.1:18380/api/admin/leases
 | `--host` | — | `127.0.0.1` | Bind host |
 | `--port` | — | `18380` | Primary gateway port |
 | `--config` | `THOTH_CONFIG` | `None` | Path to `thoth.yaml` manifest (also fallback when `--resolver-url` is set) |
-| `--resolver-url` | `THOTH_RESOLVER_URL` | `None` (with `--config`), else `http://127.0.0.1:18381` | `0-inference` control-plane URL |
+| `--resolver-url` | `THOTH_RESOLVER_URL` | `None` (with `--config`), else `http://127.0.0.1:18381` | External control-plane URL |
 | `--idle-ttl` | — | `None` | Unload idle models after `N` seconds (overrides `thoth.yaml`) |
 | `--legacy-proxy-port` | — | `None` | Optional transition port (e.g. `2000`) serving the same ASGI app |
 | `--hooks-config` | `THOTH_HOOKS_CONFIG` | `None` | Optional hooks YAML path (overrides `hooks:` in `thoth.yaml`) |

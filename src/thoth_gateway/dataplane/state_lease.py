@@ -231,7 +231,7 @@ class StateLeaseStore:
     def reap_dead_gateway_orphans(self, *, kill_grace_s: float = 2.0) -> list[dict[str, Any]]:
         """Reap any engine processes whose owning ``gateway_pid`` is no longer alive.
 
-        Safe to call from an external watchdog (e.g., 0-inference Companion) while
+        Safe to call from an external watchdog process while
         ``0-thoth`` may be running, restarting, or stopped: leases belonging to a
         live ``gateway_pid`` are never touched.
         """

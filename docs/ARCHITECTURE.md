@@ -1,10 +1,10 @@
 # 0-thoth Architecture
 
 ## Layer Placement & Canonical Mapping
-`0-thoth` (`thoth-gateway`) is **Layer 2 (Applications & Products — Single-Port `:18380` Inference Gateway & Process Supervisor)**, matching `0-Brain/docs/architecture/c4/generated-ecosystem.c4` (`ecosystem.layer_2.p_0_thoth`) and `0-thoth/contracts.yaml` (`layer: 2`).
+`0-thoth` (`thoth-gateway`) is **Layer 2 (Applications & Products — Single-Port `:18380` Inference Gateway & Process Supervisor)**, matching `contracts.yaml` (`layer: 2`).
 
 - **Owned surface:** Single-port (`:18380`) OpenAI/Anthropic/Audio/Realtime-compatible gateway, manifest-based engine supervision (`ProcessRegistry`, `LaunchSpec`), VRAM admission (`VramAdmission`), process state leases (`StateLeaseStore`), and API key lifecycle (`KeyStore`).
-- **Sibling/consumer boundary:** `0-inference` (Layer 2) supplies hardware policy and compiled `LaunchSpec` inputs; `0-harness` (Layer 3) invokes `:18380` for Tier 1 (`LFM3-Omni-2B` `/v1/realtime` on `GTX 1070`) and Tier 3 (`RX 6800`) model serving.
+- **Sibling/consumer boundary:** An external control plane (Layer 2) supplies hardware policy and compiled `LaunchSpec` inputs; downstream agent orchestrators (Layer 3) invoke `:18380` for local model serving and `/v1/realtime` endpoints.
 
 ## Boundary Gates
 1. `thoth-gateway-single-port-gate`: Enforces single-port `:18380` HTTP/WebSocket routing and request/response normalization via `create_gateway_app` and `StudioDataPlane`.
