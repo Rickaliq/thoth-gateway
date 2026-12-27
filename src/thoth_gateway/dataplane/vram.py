@@ -23,24 +23,16 @@ class default and performs no probe and records no decision; standalone
 from __future__ import annotations
 
 import asyncio
-import math
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from collections import defaultdict
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import replace
+from logging import getLogger as get_logger
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from logging import getLogger as get_logger
-from thoth_gateway.runtime.launch_spec import (
-    LaunchDeviceTarget,
-    launch_device_selection,
-    launch_device_target,
-)
 from thoth_gateway.dataplane.registry import RegistryError
 from thoth_gateway.dataplane.vram_estimates import (
     DEFAULT_SAFETY_MARGIN_MIB,
@@ -53,15 +45,42 @@ from thoth_gateway.dataplane.vram_estimates import (
     normalize_safety_margin,
     resolve_estimate,
 )
+from thoth_gateway.dataplane.vram_probe import (
+    DEFAULT_DRM_ROOT,
+    MIB,
+    PROBE_TIMEOUT_SECONDS,
+    PROBE_TTL_SECONDS,
+    _HW_PROBE_AT,
+    _HW_PROBE_CACHE,
+    _HW_PROBE_LOCK,
+    _read_int_sysfs,
+    _read_str_sysfs,
+    probe_all_gpus as _probe_all_gpus_impl,
+    probe_all_gpus_cached as _probe_all_gpus_cached_impl,
+    probe_amd_drm,
+    probe_nvidia_smi as _probe_nvidia_smi_impl,
+)
+from thoth_gateway.dataplane.vram_selection import (
+    _Reservation,
+    _Selection,
+    _extract_fit_target_mib,
+    _iso,
+    activity_payload as _activity_payload_impl,
+    device_rows as _device_rows_impl,
+    has_reservation_overlap as _has_reservation_overlap,
+    probe_document as _probe_document_impl,
+    reserved_by_device as _reserved_by_device_impl,
+    select_devices as _select_devices_impl,
+    uuid_index_map as _uuid_index_map_impl,
+)
+from thoth_gateway.runtime.launch_spec import (
+    LaunchDeviceTarget,
+    launch_device_selection,
+    launch_device_target,
+)
 
 logger = get_logger(__name__)
 
-MIB = 1024 * 1024
-#: A repeated admission within this window reuses one probe. Memory changes at
-#: engine load timescales, so this is short enough to stay truthful and long
-#: enough that a burst of starts does not run nvidia-smi once per model.
-PROBE_TTL_SECONDS = 2.0
-PROBE_TIMEOUT_SECONDS = 8.0
 INSUFFICIENT_VRAM = "INSUFFICIENT_VRAM"
 
 _ACTIVITY_TYPES = {
@@ -86,195 +105,18 @@ class VramAdmissionError(RegistryError):
         return {"error": str(self), "code": self.code, "detail": dict(self.decision)}
 
 
-@dataclass(frozen=True)
-class _Reservation:
-    token: str
-    model: str
-    devices: Tuple[int, ...]
-    mib: int
-    basis: str
-    at: float
-
-
-@dataclass(frozen=True)
-class _Selection:
-    devices: List[Dict[str, Any]]
-    error: Optional[str] = None
-    message: str = ""
-
-
-def _iso(timestamp: Optional[float] = None) -> str:
-    moment = datetime.fromtimestamp(
-        timestamp if timestamp is not None else time.time(), timezone.utc
-    )
-    return moment.isoformat()
-
-
-DEFAULT_DRM_ROOT = Path("/sys/class/drm")
-
-
-def _read_int_sysfs(path: Path) -> Optional[int]:
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-        return int(text)
-    except (OSError, ValueError):
-        return None
-
-
-def _read_str_sysfs(path: Path) -> Optional[str]:
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-        return text or None
-    except OSError:
-        return None
-
-
-def probe_amd_drm(drm_root: Path = DEFAULT_DRM_ROOT) -> List[Dict[str, Any]]:
-    """Read AMD GPU VRAM totals/usage directly from Linux DRM sysfs."""
-    root = Path(drm_root)
-    if not root.is_dir():
-        return []
-    seen: set[str] = set()
-    gpus: List[Dict[str, Any]] = []
-    vendor_index = 0
-    for dev in sorted(root.glob("card*/device")):
-        try:
-            resolved = dev.resolve()
-        except OSError:
-            continue
-        key = str(resolved)
-        if key in seen:
-            continue
-        seen.add(key)
-        vendor_hex = (_read_str_sysfs(resolved / "vendor") or "").lower()
-        if vendor_hex != "0x1002":
-            continue
-        total_bytes = _read_int_sysfs(resolved / "mem_info_vram_total")
-        used_bytes = _read_int_sysfs(resolved / "mem_info_vram_used")
-        if total_bytes is None or total_bytes <= 0 or used_bytes is None:
-            continue
-        total_mib = max(0, total_bytes // MIB)
-        used_mib = max(0, used_bytes // MIB)
-        free_mib = max(0, total_mib - used_mib)
-        pci_slot = resolved.name
-        device_id = (_read_str_sysfs(resolved / "device") or "").lower()
-        busy_pct = _read_int_sysfs(resolved / "gpu_busy_percent")
-        card_name = dev.parent.name
-        name = f"AMD Radeon ({device_id})" if device_id else f"AMD GPU ({card_name})"
-        gpus.append(
-            {
-                "index": vendor_index,
-                "vendor_index": vendor_index,
-                "vendor": "amd",
-                "uuid": f"amd-{pci_slot}",
-                "pci_slot": pci_slot,
-                "device_id": device_id,
-                "card": card_name,
-                "name": name,
-                "total_mib": total_mib,
-                "used_mib": used_mib,
-                "free_mib": free_mib,
-                "gpu_busy_percent": busy_pct,
-                "drm_path": key,
-                "vram_used_path": str(resolved / "mem_info_vram_used"),
-            }
-        )
-        vendor_index += 1
-    return gpus
-
-
 def probe_nvidia_smi() -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """Query NVIDIA GPU VRAM via ``nvidia-smi`` without external dependencies."""
-    smi = shutil.which("nvidia-smi")
-    if not smi:
-        return [], None
-    try:
-        proc = subprocess.run(
-            [
-                smi,
-                "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return [], f"nvidia-smi failed: {type(exc).__name__}: {exc}"
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        return [], f"nvidia-smi exited {proc.returncode}: {detail[:200]}"
-    gpus: List[Dict[str, Any]] = []
-    for raw_line in (proc.stdout or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 6:
-            continue
-        try:
-            idx = int(parts[0])
-            total_mib = max(0, int(float(parts[3])))
-            used_mib = max(0, int(float(parts[4])))
-            free_mib = max(0, int(float(parts[5])))
-        except ValueError:
-            continue
-        gpus.append(
-            {
-                "index": idx,
-                "vendor_index": idx,
-                "vendor": "nvidia",
-                "uuid": parts[1],
-                "name": parts[2],
-                "total_mib": total_mib,
-                "used_mib": used_mib,
-                "free_mib": free_mib,
-            }
-        )
-    return gpus, None
+    return _probe_nvidia_smi_impl(which_fn=shutil.which, run_fn=subprocess.run)
 
 
 def probe_all_gpus(drm_root: Path = DEFAULT_DRM_ROOT) -> Dict[str, Any]:
     """Probe AMD (DRM sysfs) and NVIDIA (nvidia-smi) GPUs into one normalized doc."""
-    amd_gpus = probe_amd_drm(drm_root)
-    nv_gpus, nv_err = probe_nvidia_smi()
-    combined: List[Dict[str, Any]] = []
-    next_idx = 0
-    for item in (*amd_gpus, *nv_gpus):
-        row = dict(item)
-        row.setdefault("vendor_index", row.get("index", next_idx))
-        row["index"] = next_idx
-        combined.append(row)
-        next_idx += 1
-    tools: List[str] = []
-    if amd_gpus:
-        tools.append("drm")
-    if nv_gpus or shutil.which("nvidia-smi"):
-        tools.append("nvidia-smi")
-    if amd_gpus and nv_gpus:
-        vendor: Optional[str] = "mixed"
-    elif amd_gpus:
-        vendor = "amd"
-    elif nv_gpus:
-        vendor = "nvidia"
-    else:
-        vendor = None
-    return {
-        "vendor": vendor,
-        "gpus": combined,
-        "tooling": "+".join(tools) if tools else "none",
-        "error": nv_err if (nv_err and not combined) else None,
-    }
+    return _probe_all_gpus_impl(drm_root, which_fn=shutil.which, run_fn=subprocess.run)
 
 
 async def _default_probe() -> Mapping[str, Any]:
     return await asyncio.to_thread(probe_all_gpus)
-
-
-_HW_PROBE_LOCK = threading.Lock()
-_HW_PROBE_CACHE: Optional[Dict[str, Any]] = None
-_HW_PROBE_AT: float = 0.0
 
 
 def probe_all_gpus_cached(
@@ -284,17 +126,12 @@ def probe_all_gpus_cached(
     force: bool = False,
 ) -> Dict[str, Any]:
     """TTL-cached wrapper around ``probe_all_gpus`` for pre-spawn presence checks."""
-    global _HW_PROBE_CACHE, _HW_PROBE_AT
-    now = time.monotonic()
-    if not force:
-        with _HW_PROBE_LOCK:
-            if _HW_PROBE_CACHE is not None and (now - _HW_PROBE_AT) < ttl_seconds:
-                return dict(_HW_PROBE_CACHE)
-    result = probe_all_gpus(drm_root)
-    with _HW_PROBE_LOCK:
-        _HW_PROBE_CACHE = result
-        _HW_PROBE_AT = time.monotonic()
-    return dict(result)
+    return _probe_all_gpus_cached_impl(
+        ttl_seconds=ttl_seconds,
+        drm_root=drm_root,
+        force=force,
+        probe_fn=probe_all_gpus,
+    )
 
 
 class VramAdmission:
@@ -512,8 +349,6 @@ class VramAdmission:
         ):
             fit_cap_mib = max(0, int(devices[0]["total_mib"]) - fit_target_mib)
             if fit_cap_mib < int(estimate.mib):
-                from dataclasses import replace
-
                 estimate = replace(
                     estimate,
                     mib=fit_cap_mib,
@@ -632,152 +467,30 @@ class VramAdmission:
 
     def _select_devices(self, spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
         """Map the LaunchSpec's vendor/backend/argv device target onto probe devices."""
-        target: LaunchDeviceTarget = launch_device_target(spec)
-        if target.mode == "cpu":
-            return _Selection([], "cpu", "CPU mode: the launch does not select a GPU.")
-
-        pool = list(gpus)
-        if target.vendor:
-            vendor_pool = [
-                item
-                for item in gpus
-                if str(item.get("vendor") or "").strip().lower() == target.vendor
-            ]
-            if not vendor_pool:
-                return _Selection(
-                    [],
-                    "unmappable",
-                    f"No {target.vendor} GPU is visible in the cached GPU inventory.",
-                )
-            pool = vendor_pool
-
-        if target.mode == "all":
-            if target.vendor:
-                return _Selection(
-                    pool,
-                    None,
-                    f"Inherit mode: every {target.vendor} GPU visible to the deployment.",
-                )
-            return _Selection(
-                pool, None, "Inherit mode: every GPU visible to the deployment."
-            )
-
-        selection = target.tokens or launch_device_selection(spec) or ()
-        by_vendor_index: Dict[int, Dict[str, Any]] = {}
-        by_index: Dict[int, Dict[str, Any]] = {}
-        for item in pool:
-            if item.get("vendor_index") is not None:
-                by_vendor_index[int(item["vendor_index"])] = item
-            if item.get("index") is not None:
-                by_index[int(item["index"])] = item
-        uuid_index = self._uuid_index_map(pool)
-        selected: List[Dict[str, Any]] = []
-        unmapped: List[str] = []
-        for token in selection:
-            if token.lstrip("-").isdigit():
-                idx = int(token)
-                if target.vendor:
-                    device = by_vendor_index.get(idx) or by_index.get(idx)
-                else:
-                    device = by_index.get(idx) or by_vendor_index.get(idx)
-            else:
-                index = uuid_index.get(token) or uuid_index.get(token.lower())
-                device = by_index.get(int(index)) if index is not None else None
-            if device is None:
-                unmapped.append(token)
-            elif device not in selected:
-                selected.append(device)
-        if unmapped:
-            return _Selection(
-                [],
-                "unmappable",
-                "GPU identity is not visible in the cached GPU inventory: " + ", ".join(unmapped),
-            )
-        if not selected:
-            return _Selection([], "cpu", "No GPU is selected by the launch spec.")
-        return _Selection(selected, None, "")
+        return _select_devices_impl(spec, gpus)
 
     @staticmethod
     def _uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
-        mapping: Dict[str, int] = {}
-        for item in gpus:
-            if not isinstance(item, Mapping):
-                continue
-            uuid_value = item.get("uuid")
-            pci_slot = item.get("pci_slot")
-            index = item.get("index")
-            if index is None:
-                continue
-            try:
-                idx = int(index)
-                for key in (uuid_value, pci_slot):
-                    if key:
-                        mapping.setdefault(str(key), idx)
-                        mapping.setdefault(str(key).lower(), idx)
-            except (TypeError, ValueError):
-                continue
-        return mapping
+        return _uuid_index_map_impl(gpus)
 
     def _device_rows(
         self, devices: List[Dict[str, Any]]
     ) -> Tuple[List[Dict[str, Any]], int, int]:
-        reserved = self._reserved_by_device()
-        rows: List[Dict[str, Any]] = []
-        available = 0
-        total_margin = 0
-        for device in devices:
-            index = int(device.get("index") or 0)
-            vendor = str(device.get("vendor") or "").strip().lower() or None
-            margin = self.effective_margin_mib(vendor)
-            free_mib = max(0, int(device.get("free_mib") or 0))
-            reserved_mib = int(reserved.get(index, 0.0))
-            usable = max(0, free_mib - margin - reserved_mib)
-            available += usable
-            total_margin += margin
-            rows.append(
-                {
-                    "index": index,
-                    "vendor": vendor or "unknown",
-                    "uuid": str(device.get("uuid") or ""),
-                    "name": str(device.get("name") or ""),
-                    "total_mib": int(device.get("total_mib") or 0),
-                    "free_mib": free_mib,
-                    "used_mib": int(device.get("used_mib") or 0),
-                    "reserved_mib": reserved_mib,
-                    "margin_mib": margin,
-                    "available_mib": usable,
-                }
-            )
-        return rows, int(available), int(total_margin)
+        return _device_rows_impl(
+            devices,
+            reserved=self._reserved_by_device(),
+            margin_for_vendor=self.effective_margin_mib,
+        )
 
     def _reserved_by_device(self) -> Dict[int, float]:
-        """Split each in-flight reservation evenly across its device set.
-
-        The estimate is per model, not per device, and a multi-GPU start may
-        spread the model unevenly. An even split keeps the aggregate arithmetic
-        exact (sum of available = free - margins - reservations) instead of
-        double-counting the whole estimate on every device.
-        """
-        totals: Dict[int, float] = defaultdict(float)
         with self._lock:
             reservations = list(self._reservations.values())
-        for item in reservations:
-            if not item.devices:
-                continue
-            share = item.mib / len(item.devices)
-            for index in item.devices:
-                totals[int(index)] += share
-        return {index: int(math.floor(value)) for index, value in totals.items()}
+        return _reserved_by_device_impl(reservations)
 
     def _has_overlap(self, devices: Any, *, exclude: str = "") -> bool:
-        wanted = {int(index) for index in devices or ()}
-        if not wanted:
-            return False
         with self._lock:
             reservations = list(self._reservations.values())
-        return any(
-            item.token != exclude and wanted.intersection(item.devices) for item in reservations
-        )
+        return _has_reservation_overlap(reservations, devices, exclude=exclude)
 
     def _make_token(
         self,
@@ -848,8 +561,8 @@ class VramAdmission:
     ) -> Optional[Dict[str, Any]]:
         decision["decision"] = outcome
         decision["reason"] = message
-        # Generic API error renderers (Studio's own included) look for
-        # detail.message; keep the truthful sentence there as well.
+        # Generic API error renderers look for detail.message; keep the
+        # truthful sentence there as well.
         decision["message"] = message
         decision["at"] = _iso()
         with self._lock:
@@ -863,26 +576,7 @@ class VramAdmission:
 
     @staticmethod
     def _activity_payload(decision: Mapping[str, Any]) -> Dict[str, Any]:
-        return {
-            "model": decision.get("model"),
-            "engine": decision.get("engine"),
-            "decision": decision.get("decision"),
-            "estimate_mib": decision.get("estimate_mib"),
-            "estimate_source": decision.get("estimate_source"),
-            "available_mib": decision.get("available_mib"),
-            "deficit_mib": decision.get("deficit_mib"),
-            "reason": decision.get("reason"),
-            "devices": [
-                {
-                    "index": device.get("index"),
-                    "free_mib": device.get("free_mib"),
-                    "reserved_mib": device.get("reserved_mib"),
-                    "available_mib": device.get("available_mib"),
-                }
-                for device in decision.get("devices") or []
-                if isinstance(device, Mapping)
-            ],
-        }
+        return _activity_payload_impl(decision)
 
     async def _model_estimate_inputs(self, model_id: str) -> Tuple[Any, Optional[int]]:
         if self._model_info is None or not model_id:
@@ -946,58 +640,4 @@ class VramAdmission:
 
     @staticmethod
     def _probe_document(result: Mapping[str, Any]) -> Dict[str, Any]:
-        gpus = [dict(item) for item in result.get("gpus") or [] if isinstance(item, Mapping)]
-        tooling = str(result.get("tooling") or "unknown")
-        error = result.get("error")
-        if gpus:
-            status = "ok"
-        elif tooling == "none" and not error:
-            status = "cpu"
-        elif error:
-            status = "failed"
-        else:
-            status = "cpu"
-        return {
-            "status": status,
-            "vendor": result.get("vendor"),
-            "at": _iso(),
-            "devices": gpus,
-            "error": error,
-            "tooling": tooling,
-        }
-
-
-def _extract_fit_target_mib(argv: Any) -> Optional[int]:
-    """Return ``--fit-target`` MiB from *argv* only when ``--fit on`` is also active."""
-    if not isinstance(argv, (list, tuple)):
-        return None
-    fit_on = False
-    target: Optional[int] = None
-    tokens = [str(x) for x in argv]
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--fit" and i + 1 < len(tokens):
-            fit_on = tokens[i + 1].strip().lower() in {"on", "1", "true", "auto"}
-            i += 2
-            continue
-        if tok.startswith("--fit="):
-            fit_on = tok.split("=", 1)[1].strip().lower() in {"on", "1", "true", "auto"}
-            i += 1
-            continue
-        if tok == "--fit-target" and i + 1 < len(tokens):
-            try:
-                target = max(0, int(float(tokens[i + 1].strip())))
-            except ValueError:
-                target = None
-            i += 2
-            continue
-        if tok.startswith("--fit-target="):
-            try:
-                target = max(0, int(float(tok.split("=", 1)[1].strip())))
-            except ValueError:
-                target = None
-            i += 1
-            continue
-        i += 1
-    return target if (fit_on and target is not None) else None
+        return _probe_document_impl(result)

@@ -1,0 +1,279 @@
+"""Device selection, reservation arithmetic, and decision formatting for VRAM admission."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from thoth_gateway.runtime.launch_spec import (
+    LaunchDeviceTarget,
+    launch_device_selection,
+    launch_device_target,
+)
+
+
+@dataclass(frozen=True)
+class _Reservation:
+    token: str
+    model: str
+    devices: Tuple[int, ...]
+    mib: int
+    basis: str
+    at: float
+
+
+@dataclass(frozen=True)
+class _Selection:
+    devices: List[Dict[str, Any]]
+    error: Optional[str] = None
+    message: str = ""
+
+
+def _iso(timestamp: Optional[float] = None) -> str:
+    moment = datetime.fromtimestamp(
+        timestamp if timestamp is not None else time.time(), timezone.utc
+    )
+    return moment.isoformat()
+
+
+def uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Map device UUIDs and PCI slots (exact and lowercased) to normalized GPU index."""
+    mapping: Dict[str, int] = {}
+    for item in gpus:
+        if not isinstance(item, Mapping):
+            continue
+        uuid_value = item.get("uuid")
+        pci_slot = item.get("pci_slot")
+        index = item.get("index")
+        if index is None:
+            continue
+        try:
+            idx = int(index)
+            for key in (uuid_value, pci_slot):
+                if key:
+                    mapping.setdefault(str(key), idx)
+                    mapping.setdefault(str(key).lower(), idx)
+        except (TypeError, ValueError):
+            continue
+    return mapping
+
+
+def select_devices(spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
+    """Map the LaunchSpec's vendor/backend/argv device target onto probe devices."""
+    target: LaunchDeviceTarget = launch_device_target(spec)
+    if target.mode == "cpu":
+        return _Selection([], "cpu", "CPU mode: the launch does not select a GPU.")
+
+    pool = list(gpus)
+    if target.vendor:
+        vendor_pool = [
+            item
+            for item in gpus
+            if str(item.get("vendor") or "").strip().lower() == target.vendor
+        ]
+        if not vendor_pool:
+            return _Selection(
+                [],
+                "unmappable",
+                f"No {target.vendor} GPU is visible in the cached GPU inventory.",
+            )
+        pool = vendor_pool
+
+    if target.mode == "all":
+        if target.vendor:
+            return _Selection(
+                pool,
+                None,
+                f"Inherit mode: every {target.vendor} GPU visible to the deployment.",
+            )
+        return _Selection(
+            pool, None, "Inherit mode: every GPU visible to the deployment."
+        )
+
+    selection = target.tokens or launch_device_selection(spec) or ()
+    by_vendor_index: Dict[int, Dict[str, Any]] = {}
+    by_index: Dict[int, Dict[str, Any]] = {}
+    for item in pool:
+        if item.get("vendor_index") is not None:
+            by_vendor_index[int(item["vendor_index"])] = item
+        if item.get("index") is not None:
+            by_index[int(item["index"])] = item
+    uuid_index = uuid_index_map(pool)
+    selected: List[Dict[str, Any]] = []
+    unmapped: List[str] = []
+    for token in selection:
+        if token.lstrip("-").isdigit():
+            idx = int(token)
+            if target.vendor:
+                device = by_vendor_index.get(idx) or by_index.get(idx)
+            else:
+                device = by_index.get(idx) or by_vendor_index.get(idx)
+        else:
+            index = uuid_index.get(token) or uuid_index.get(token.lower())
+            device = by_index.get(int(index)) if index is not None else None
+        if device is None:
+            unmapped.append(token)
+        elif device not in selected:
+            selected.append(device)
+    if unmapped:
+        return _Selection(
+            [],
+            "unmappable",
+            "GPU identity is not visible in the cached GPU inventory: " + ", ".join(unmapped),
+        )
+    if not selected:
+        return _Selection([], "cpu", "No GPU is selected by the launch spec.")
+    return _Selection(selected, None, "")
+
+
+def reserved_by_device(reservations: Iterable[_Reservation]) -> Dict[int, int]:
+    """Split each in-flight reservation evenly across its device set.
+
+    The estimate is per model, not per device, and a multi-GPU start may
+    spread the model unevenly. An even split keeps the aggregate arithmetic
+    exact (sum of available = free - margins - reservations) instead of
+    double-counting the whole estimate on every device.
+    """
+    totals: Dict[int, float] = defaultdict(float)
+    for item in reservations:
+        if not item.devices:
+            continue
+        share = item.mib / len(item.devices)
+        for index in item.devices:
+            totals[int(index)] += share
+    return {index: int(math.floor(value)) for index, value in totals.items()}
+
+
+def has_reservation_overlap(
+    reservations: Iterable[_Reservation], devices: Any, *, exclude: str = ""
+) -> bool:
+    """Return True if any reservation other than ``exclude`` touches ``devices``."""
+    wanted = {int(index) for index in devices or ()}
+    if not wanted:
+        return False
+    return any(
+        item.token != exclude and wanted.intersection(item.devices) for item in reservations
+    )
+
+
+def device_rows(
+    devices: List[Dict[str, Any]],
+    *,
+    reserved: Mapping[int, float],
+    margin_for_vendor: Callable[[Optional[str]], int],
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Build per-device admission rows and aggregate available/margin MiB."""
+    rows: List[Dict[str, Any]] = []
+    available = 0
+    total_margin = 0
+    for device in devices:
+        index = int(device.get("index") or 0)
+        vendor = str(device.get("vendor") or "").strip().lower() or None
+        margin = margin_for_vendor(vendor)
+        free_mib = max(0, int(device.get("free_mib") or 0))
+        reserved_mib = int(reserved.get(index, 0.0))
+        usable = max(0, free_mib - margin - reserved_mib)
+        available += usable
+        total_margin += margin
+        rows.append(
+            {
+                "index": index,
+                "vendor": vendor or "unknown",
+                "uuid": str(device.get("uuid") or ""),
+                "name": str(device.get("name") or ""),
+                "total_mib": int(device.get("total_mib") or 0),
+                "free_mib": free_mib,
+                "used_mib": int(device.get("used_mib") or 0),
+                "reserved_mib": reserved_mib,
+                "margin_mib": margin,
+                "available_mib": usable,
+            }
+        )
+    return rows, int(available), int(total_margin)
+
+
+def activity_payload(decision: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build the activity ring payload for an admission decision."""
+    return {
+        "model": decision.get("model"),
+        "engine": decision.get("engine"),
+        "decision": decision.get("decision"),
+        "estimate_mib": decision.get("estimate_mib"),
+        "estimate_source": decision.get("estimate_source"),
+        "available_mib": decision.get("available_mib"),
+        "deficit_mib": decision.get("deficit_mib"),
+        "reason": decision.get("reason"),
+        "devices": [
+            {
+                "index": device.get("index"),
+                "free_mib": device.get("free_mib"),
+                "reserved_mib": device.get("reserved_mib"),
+                "available_mib": device.get("available_mib"),
+            }
+            for device in decision.get("devices") or []
+            if isinstance(device, Mapping)
+        ],
+    }
+
+
+def probe_document(result: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize a raw probe dict into the snapshot ``probe`` status document."""
+    gpus = [dict(item) for item in result.get("gpus") or [] if isinstance(item, Mapping)]
+    tooling = str(result.get("tooling") or "unknown")
+    error = result.get("error")
+    if gpus:
+        status = "ok"
+    elif tooling == "none" and not error:
+        status = "cpu"
+    elif error:
+        status = "failed"
+    else:
+        status = "cpu"
+    return {
+        "status": status,
+        "vendor": result.get("vendor"),
+        "at": _iso(),
+        "devices": gpus,
+        "error": error,
+        "tooling": tooling,
+    }
+
+
+def _extract_fit_target_mib(argv: Any) -> Optional[int]:
+    """Return ``--fit-target`` MiB from *argv* only when ``--fit on`` is also active."""
+    if not isinstance(argv, (list, tuple)):
+        return None
+    fit_on = False
+    target: Optional[int] = None
+    tokens = [str(x) for x in argv]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--fit" and i + 1 < len(tokens):
+            fit_on = tokens[i + 1].strip().lower() in {"on", "1", "true", "auto"}
+            i += 2
+            continue
+        if tok.startswith("--fit="):
+            fit_on = tok.split("=", 1)[1].strip().lower() in {"on", "1", "true", "auto"}
+            i += 1
+            continue
+        if tok == "--fit-target" and i + 1 < len(tokens):
+            try:
+                target = max(0, int(float(tokens[i + 1].strip())))
+            except ValueError:
+                target = None
+            i += 2
+            continue
+        if tok.startswith("--fit-target="):
+            try:
+                target = max(0, int(float(tok.split("=", 1)[1].strip())))
+            except ValueError:
+                target = None
+            i += 1
+            continue
+        i += 1
+    return target if (fit_on and target is not None) else None
