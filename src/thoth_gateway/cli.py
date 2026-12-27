@@ -120,6 +120,16 @@ async def _serve_async(
             (Path(config_path).resolve().parent if config_path else Path.cwd()) / "runtime" / "leases"
         )
 
+        from thoth_gateway.dataplane.accounting import get_accounting
+
+        accounting_path = os.environ.get("THOTH_ACCOUNTING_DB") or settings.get("accounting_db") or None
+        accounting_store = get_accounting(accounting_path)
+        import logging as _logging
+
+        _logging.getLogger("thoth_gateway.cli").info(
+            "Request accounting DB: %s", accounting_store.path
+        )
+
         always_resident = {e.id for e in entries if e.always_resident}
         if resolver_url:
             from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider
@@ -140,6 +150,7 @@ async def _serve_async(
                 registry=proc_registry,
                 resolve_model=dynamic_provider.resolve_model,
                 catalog=dynamic_provider.build_catalog_provider(),
+                accounting=accounting_store,
             )
         else:
             from thoth_gateway.runtime.manifest_loader import ReloadableManifestProvider
@@ -161,6 +172,7 @@ async def _serve_async(
                 registry=proc_registry,
                 resolve_model=manifest_provider.resolve_model,
                 catalog=manifest_provider.build_catalog_provider(),
+                accounting=accounting_store,
             )
 
     hook_pipeline = None
@@ -203,7 +215,11 @@ async def _serve_async(
     servers = [
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
     ]
-    await asyncio.gather(*(srv.serve() for srv in servers))
+    try:
+        await asyncio.gather(*(srv.serve() for srv in servers))
+    finally:
+        if dataplane is not None:
+            await dataplane.close()
 
 
 def _resolve_binary(exe: str) -> str | None:

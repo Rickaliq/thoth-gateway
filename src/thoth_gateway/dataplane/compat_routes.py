@@ -102,7 +102,7 @@ async def handle_compat_route(
             )
         return True
 
-    if path == "/slots" and method in ("GET", "HEAD") and _is_strict_props(scope):
+    if path == "/slots" and method in ("GET", "HEAD"):
         return await dp._handle_strict_slots(send, scope, method, origin)
 
     if path not in _COMPAT_DISCOVERY_PATHS or method not in ("GET", "HEAD"):
@@ -185,6 +185,22 @@ async def handle_compat_route(
                 extra_headers=[(b"x-thoth-props-source", b"live")],
             )
             return True
+
+        target_id, _row, _running_ids, reason = dp._select_live_compat_target(scope)
+        if target_id and reason == "ok":
+            payload, err = await dp._query_engine_json(method, path, target_id, require_dict=True)
+            if payload is None and path == "/v1/props" and err == "upstream returned HTTP 404":
+                payload, err = await dp._query_engine_json(method, "/props", target_id, require_dict=True)
+            if payload is not None:
+                live_payload = {**payload, "source": "live"}
+                await _json_response(
+                    send,
+                    200,
+                    live_payload,
+                    origin=origin,
+                    extra_headers=[(b"x-thoth-props-source", b"live")],
+                )
+                return True
 
         row, _rows = await dp._compat_model(scope)
         payload = await dp._compat_engine_json(method, path, row)
@@ -604,7 +620,7 @@ async def compat_engine_json(
     model_id = str(row.get("id") or "")
     active = getattr(dp.registry, "active", None)
     generation = active(model_id) if active and model_id else None
-    if generation is None:
+    if generation is None or not getattr(generation, "ready", False):
         return None
     try:
         response = await dp.client.request(

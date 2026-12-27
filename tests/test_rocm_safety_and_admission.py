@@ -190,22 +190,23 @@ def test_vram_admission_respects_argv_fit_target_cap() -> None:
         }
 
     async def _model_info(_model_id: str):
-        return {"vram_estimate_mib": 13066, "file_size": None}
+        return {"vram_estimate_mib": 14500, "file_size": None}
 
     vram = VramAdmission(model_info=_model_info, probe=_probe)
     vram.apply_settings({"vram_admission": "enforce", "workstation_envelope": "work"})
 
-    # fit_target=2560 -> cap 13808 > 13066, so static 13066 > 12931 still rejects (409).
+    # desktop=877 MiB -> reserve=2048, available=min(14336, 16368-2048)=14320.
+    # fit_target=1024 -> cap 15344 > 14500, so static 14500 > 14320 rejects (409).
     tight = _spec(
         model_id="muse",
         engine_id="llama_rocm_rdna_boosts",
-        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "2560"],
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "1024"],
         env_set={"HIP_VISIBLE_DEVICES": "0"},
     )
     with pytest.raises(VramAdmissionError):
         asyncio.run(vram.admit(tight))
 
-    # fit_target=3584 -> cap 12784 <= 12931, admitted cleanly with +fit_target provenance!
+    # fit_target=3584 -> cap 12784 <= 14320, admitted cleanly with +fit_target provenance!
     safe = _spec(
         model_id="muse",
         engine_id="llama_rocm_rdna_boosts",
@@ -252,29 +253,29 @@ def test_vram_admission_mixed_vendor_per_device_margins() -> None:
 
     async def _model_info(model_id: str):
         if model_id == "amd-big":
-            return {"vram_estimate_mib": 12257, "file_size": None}
+            return {"vram_estimate_mib": 13500, "file_size": None}
         if model_id == "nv-fit":
             return {"vram_estimate_mib": 7000, "file_size": None}
         if model_id == "amd-derived":
-            return {"vram_estimate_mib": None, "file_size": 13000 * 1024 * 1024}
+            return {"vram_estimate_mib": None, "file_size": 14000 * 1024 * 1024}
         return None
 
     vram = VramAdmission(model_info=_model_info, probe=_probe)
     vram.apply_settings({"vram_admission": "enforce", "workstation_envelope": "work"})
 
-    # AMD work envelope: 14384 - 2560 = 11824 MiB available -> 12257 rejected (409).
+    # AMD dynamic desktop: desktop=2000 -> reserve=max(2048, 2000+1024)=3024, available=13360.
     rocm_spec = _spec(
         model_id="amd-big",
         engine_id="unsloth_llama_rocm",
-        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "2560"],
+        argv=["--device", "ROCm0", "--fit", "on", "--fit-target", "2048"],
         env_set={"HIP_VISIBLE_DEVICES": "0"},
     )
     with pytest.raises(VramAdmissionError) as exc_info:
         asyncio.run(vram.admit(rocm_spec))
     assert exc_info.value.http_status == 409
     assert exc_info.value.code == "INSUFFICIENT_VRAM"
-    assert exc_info.value.decision["safety_margin_mib"] == 2560
-    assert exc_info.value.decision["available_mib"] == 11824
+    assert exc_info.value.decision["safety_margin_mib"] == 3024
+    assert exc_info.value.decision["available_mib"] == 13360
 
     # NVIDIA work envelope: margin is 0 MiB -> 7000 fits 7192!
     nv_spec = _spec(
@@ -339,7 +340,7 @@ models:
 
     adm_default = cli._build_vram_admission({}, entries)
     assert adm_default.mode == "enforce"
-    assert adm_default.effective_margin_mib("amd") == 2560
+    assert adm_default.effective_margin_mib("amd") == 2048
 
     file_size, est = asyncio.run(adm._model_estimate_inputs("m1"))
     assert file_size == 2 * 1024 * 1024
@@ -383,14 +384,13 @@ def test_rocm_safety_guard_blocks_unsafe_launches_and_fails_closed() -> None:
             )
         )
 
-    # 4. --fit-target 2048 passes with warning activity.
+    # 4. --fit-target 2048 passes cleanly (matches recommended desktop reserve 2048 MiB).
     reg._check_rocm_safety(
         _spec(
             argv=["--device", "ROCm0", "--n-gpu-layers", "99", "--fit", "on", "--fit-target", "2048"],
             env_set={"HIP_VISIBLE_DEVICES": "0"},
         )
     )
-    assert any(a["type"] == "rocm_safety_warning" for a in reg.activities.values())
 
     # 5. --fit-target 2560 + --mmproj with --no-mmproj-offload passes cleanly.
     reg._check_rocm_safety(
@@ -412,14 +412,15 @@ def test_rocm_safety_guard_blocks_unsafe_launches_and_fails_closed() -> None:
         )
     )
 
-    # 6. Idle envelope lowers AMD margin below 2560 -> guard does not block.
+    # 6. Idle envelope keeps protected AMD reserve floor at 2048 MiB -> guard still blocks unsafe launch.
     vram.set_workstation_envelope("idle")
-    reg._check_rocm_safety(
-        _spec(
-            argv=["--device", "ROCm0", "--n-gpu-layers", "99"],
-            env_set={"HIP_VISIBLE_DEVICES": "0"},
+    with pytest.raises(RocmSafetyError):
+        reg._check_rocm_safety(
+            _spec(
+                argv=["--device", "ROCm0", "--n-gpu-layers", "99"],
+                env_set={"HIP_VISIBLE_DEVICES": "0"},
+            )
         )
-    )
 
     # 7. Unexpected exception inside admission.admit() fails closed on protected-desktop AMD.
     class _BrokenAdmission:
@@ -578,7 +579,7 @@ def test_registry_vram_property_and_error_propagation_routes() -> None:
     # Real ProcessRegistry exposes .vram -> 200 (not 503).
     r_env = client.post("/api/admin/workstation-envelope", json={"envelope": "work"})
     assert r_env.status_code == 200
-    assert r_env.json()["amd_margin_mib"] == 2560
+    assert r_env.json()["amd_margin_mib"] == 2048
 
     # /api/models/{id}/load preserves GpuCooldownError 503 + retry_after.
     r_load = client.post("/api/models/m1/load")

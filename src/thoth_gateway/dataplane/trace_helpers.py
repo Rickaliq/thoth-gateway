@@ -12,7 +12,6 @@ from typing import Any
 
 from thoth_gateway.dataplane.accounting import AdmissionError
 from thoth_gateway.dataplane.http_helpers import (
-    _is_strict_props,
     _json_body,
     _json_response,
     _quota_headers,
@@ -343,7 +342,7 @@ def is_control_path(
         path.startswith("/api/models/")
         and (path.endswith("/logs") or path.endswith("/runtime-config"))
     )
-    control |= path == "/slots" and method in ("GET", "HEAD") and _is_strict_props(scope)
+    control |= path == "/slots" and method in ("GET", "HEAD")
     control |= path == "/api/profiles/active" and method == "PUT"
     return control
 

@@ -190,6 +190,12 @@ async def test_props_slots_source_tagging_strict_mode_and_runtime_config(tmp_pat
             assert r_slots_h.status_code == 503
             assert registry.snapshot() == []
 
+            # Standard non-strict GET /slots when stopped also fails closed with 503 (never 400 missing_model)
+            r_slots_plain_stopped = await client.get("/slots")
+            assert r_slots_plain_stopped.status_code == 503
+            assert r_slots_plain_stopped.json()["code"] == "engine_not_ready"
+            assert registry.snapshot() == []
+
             # 4. Non-spawning runtime-config when stopped
             r_rc_stopped = await client.get("/api/models/role:coding_worker/runtime-config")
             assert r_rc_stopped.status_code == 200
@@ -234,6 +240,13 @@ async def test_props_slots_source_tagging_strict_mode_and_runtime_config(tmp_pat
             assert r_slots_live.headers.get("x-thoth-props-source") == "live"
             assert isinstance(r_slots_live.json(), list)
             assert r_slots_live.json()[0]["n_ctx"] == 4096
+
+            # Standard non-strict GET /slots proxies live JSON directly
+            r_slots_plain_live = await client.get("/slots")
+            assert r_slots_plain_live.status_code == 200
+            assert r_slots_plain_live.headers.get("x-thoth-props-source") == "live"
+            assert isinstance(r_slots_plain_live.json(), list)
+            assert r_slots_plain_live.json()[0]["n_ctx"] == 4096
 
             r_rc_live = await client.get("/api/models/model-a/runtime-config")
             assert r_rc_live.status_code == 200

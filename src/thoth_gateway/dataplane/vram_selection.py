@@ -164,11 +164,45 @@ def has_reservation_overlap(
     )
 
 
+DEFAULT_AMD_MIN_RESERVE_MIB = 2048
+DEFAULT_AMD_DESKTOP_LEEWAY_MIB = 1024
+DEFAULT_AMD_MAX_MODEL_BUDGET_MIB = 14336
+
+
+def compute_amd_desktop_vram_policy(
+    total_mib: int,
+    used_mib: int,
+    engine_used_mib: int = 0,
+    *,
+    min_reserve_mib: int = DEFAULT_AMD_MIN_RESERVE_MIB,
+    desktop_leeway_mib: int = DEFAULT_AMD_DESKTOP_LEEWAY_MIB,
+    max_model_budget_mib: int = DEFAULT_AMD_MAX_MODEL_BUDGET_MIB,
+) -> dict[str, int]:
+    """Compute dynamic AMD desktop VRAM reserve and model budget in MiB."""
+    total = max(0, int(total_mib))
+    used = max(0, int(used_mib))
+    engine = max(0, int(engine_used_mib))
+    desktop_used_mib = max(0, used - engine)
+    effective_reserve_mib = max(int(min_reserve_mib), desktop_used_mib + int(desktop_leeway_mib))
+    effective_max_model_budget_mib = max(
+        0, min(int(max_model_budget_mib), total - effective_reserve_mib)
+    )
+    available_for_models_mib = max(0, effective_max_model_budget_mib - engine)
+    return {
+        "desktop_used_mib": desktop_used_mib,
+        "effective_reserve_mib": effective_reserve_mib,
+        "effective_max_model_budget_mib": effective_max_model_budget_mib,
+        "available_for_models_mib": available_for_models_mib,
+    }
+
+
 def device_rows(
     devices: list[dict[str, Any]],
     *,
     reserved: Mapping[int, float],
     margin_for_vendor: Callable[[str | None], int],
+    engine_used_by_device: Mapping[int, int] | None = None,
+    dynamic_amd_desktop: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Build per-device admission rows and aggregate available/margin MiB."""
     rows: list[dict[str, Any]] = []
@@ -178,25 +212,46 @@ def device_rows(
         index = int(device.get("index") or 0)
         vendor = str(device.get("vendor") or "").strip().lower() or None
         margin = margin_for_vendor(vendor)
+        total_mib = int(device.get("total_mib") or 0)
+        used_mib = int(device.get("used_mib") or 0)
         free_mib = max(0, int(device.get("free_mib") or 0))
         reserved_mib = int(reserved.get(index, 0.0))
-        usable = max(0, free_mib - margin - reserved_mib)
+        engine_used_mib = max(0, int((engine_used_by_device or {}).get(index, 0) or 0))
+        desktop_used_mib: int | None = None
+        if dynamic_amd_desktop and vendor == "amd" and margin < 16384 and total_mib > 0:
+            policy = compute_amd_desktop_vram_policy(
+                total_mib,
+                used_mib,
+                engine_used_mib,
+                min_reserve_mib=max(DEFAULT_AMD_MIN_RESERVE_MIB, margin),
+            )
+            margin = policy["effective_reserve_mib"]
+            desktop_used_mib = policy["desktop_used_mib"]
+            usable = (
+                0
+                if free_mib == 0
+                else max(0, policy["available_for_models_mib"] - reserved_mib)
+            )
+        else:
+            usable = max(0, free_mib - margin - reserved_mib)
         available += usable
         total_margin += margin
-        rows.append(
-            {
-                "index": index,
-                "vendor": vendor or "unknown",
-                "uuid": str(device.get("uuid") or ""),
-                "name": str(device.get("name") or ""),
-                "total_mib": int(device.get("total_mib") or 0),
-                "free_mib": free_mib,
-                "used_mib": int(device.get("used_mib") or 0),
-                "reserved_mib": reserved_mib,
-                "margin_mib": margin,
-                "available_mib": usable,
-            }
-        )
+        row: dict[str, Any] = {
+            "index": index,
+            "vendor": vendor or "unknown",
+            "uuid": str(device.get("uuid") or ""),
+            "name": str(device.get("name") or ""),
+            "total_mib": total_mib,
+            "free_mib": free_mib,
+            "used_mib": used_mib,
+            "reserved_mib": reserved_mib,
+            "margin_mib": margin,
+            "available_mib": usable,
+        }
+        if desktop_used_mib is not None:
+            row["desktop_used_mib"] = desktop_used_mib
+            row["engine_used_mib"] = engine_used_mib
+        rows.append(row)
     return rows, int(available), int(total_margin)
 
 

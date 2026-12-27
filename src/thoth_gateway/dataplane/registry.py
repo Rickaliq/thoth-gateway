@@ -251,6 +251,28 @@ class ProcessRegistry:
             binder = getattr(admission, "bind_activity", None)
             if binder is not None:
                 binder(self._record_admission_activity)
+            engine_binder = getattr(admission, "bind_active_engine_provider", None)
+            if engine_binder is not None:
+                engine_binder(self._active_engine_used_by_device)
+
+    def _active_engine_used_by_device(self) -> dict[int, int]:
+        """Sum observed resident VRAM MiB per GPU index across active generations."""
+        totals: dict[int, int] = {}
+        for gen in list(self._active.values()):
+            vram_doc = getattr(gen, "vram", None)
+            if not isinstance(vram_doc, dict):
+                continue
+            for dev in vram_doc.get("devices") or ():
+                if not isinstance(dev, dict) or dev.get("index") is None:
+                    continue
+                try:
+                    idx = int(dev["index"])
+                    delta = max(0, int(dev.get("delta_mib") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if delta > 0:
+                    totals[idx] = totals.get(idx, 0) + delta
+        return totals
 
     @property
     def vram(self) -> Any | None:

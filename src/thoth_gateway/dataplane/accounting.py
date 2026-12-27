@@ -929,11 +929,21 @@ _instances: dict[str, Accounting] = {}
 _instances_lock = threading.Lock()
 
 
-def get_accounting() -> Accounting:
-    from backend.data_store import get_store
+def get_accounting(path: str | Path | None = None) -> Accounting:
+    if path is not None and str(path).strip():
+        resolved = str(Path(str(path)).expanduser().resolve())
+    elif os.environ.get("THOTH_ACCOUNTING_DB", "").strip():
+        resolved = str(Path(os.environ["THOTH_ACCOUNTING_DB"].strip()).expanduser().resolve())
+    else:
+        try:
+            from backend.data_store import get_store
 
-    path = os.path.join(get_store()._config_dir, "proxy-accounting.sqlite3")
+            resolved = os.path.join(get_store()._config_dir, "proxy-accounting.sqlite3")
+        except ImportError:
+            from thoth_gateway.config import get_data_dir
+
+            resolved = os.path.join(str(get_data_dir()), "proxy-accounting.sqlite3")
     with _instances_lock:
-        if path not in _instances:
-            _instances[path] = Accounting(path)
-        return _instances[path]
+        if resolved not in _instances:
+            _instances[resolved] = Accounting(resolved)
+        return _instances[resolved]

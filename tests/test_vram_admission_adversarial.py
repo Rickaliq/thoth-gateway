@@ -281,7 +281,8 @@ def test_enforce_mode_rejects_launch_that_breaches_desktop_reserve_floor() -> No
             "vram_admission": "enforce",
             "vram_safety_margin_mib": 0,
             "workstation_envelope": "work",
-            "vram_estimates": {"tight-model": 10000},  # 12288 free - 2560 floor = 9728 usable
+            # total=16384, used=4096 -> reserve=max(2048, 4096+1024)=5120, usable=11264
+            "vram_estimates": {"tight-model": 11500},
         }
     )
     spec = _spec(
@@ -292,8 +293,8 @@ def test_enforce_mode_rejects_launch_that_breaches_desktop_reserve_floor() -> No
     with pytest.raises(VramAdmissionError) as exc_info:
         asyncio.run(vram.admit(spec))
     assert exc_info.value.decision["decision"] == "rejected"
-    assert exc_info.value.decision["safety_margin_mib"] >= DEFAULT_ROCM_PROTECTED_MARGIN_MIB
-    assert exc_info.value.decision["deficit_mib"] == 10000 - (12288 - 2560)
+    assert exc_info.value.decision["safety_margin_mib"] == 5120
+    assert exc_info.value.decision["deficit_mib"] == 11500 - 11264
 
 
 def test_rocm_safety_guard_rejects_missing_fit_and_unbounded_kv() -> None:

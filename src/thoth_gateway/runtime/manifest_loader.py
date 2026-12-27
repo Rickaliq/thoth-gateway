@@ -72,6 +72,8 @@ def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEnt
         settings["vram_safety_margin_mib"] = raw["vram_safety_margin_mib"]
     if raw.get("workstation_envelope") is not None:
         settings["workstation_envelope"] = str(raw["workstation_envelope"])
+    if raw.get("accounting_db") is not None:
+        settings["accounting_db"] = str(raw["accounting_db"])
     if isinstance(raw.get("vram_estimates"), dict):
         settings["vram_estimates"] = dict(raw["vram_estimates"])
     models_raw = raw.get("models")

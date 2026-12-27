@@ -62,11 +62,15 @@ from thoth_gateway.dataplane.vram_probe import (
     probe_nvidia_smi as _probe_nvidia_smi_impl,
 )
 from thoth_gateway.dataplane.vram_selection import (
+    DEFAULT_AMD_DESKTOP_LEEWAY_MIB,
+    DEFAULT_AMD_MAX_MODEL_BUDGET_MIB,
+    DEFAULT_AMD_MIN_RESERVE_MIB,
     _Reservation,
     _Selection,
     _extract_fit_target_mib,
     _iso,
     activity_payload as _activity_payload_impl,
+    compute_amd_desktop_vram_policy,
     device_rows as _device_rows_impl,
     has_reservation_overlap as _has_reservation_overlap,
     probe_document as _probe_document_impl,
@@ -153,12 +157,13 @@ class VramAdmission:
         self._probe_impl = probe or _default_probe
         self._lock = threading.RLock()
         self._activity: Optional[Callable[[str, Mapping[str, Any]], None]] = None
+        self._active_engine_provider: Optional[Callable[[], Mapping[int, int]]] = None
         self._mode = "off"
         self._margin = DEFAULT_SAFETY_MARGIN_MIB
         self._workstation_envelope = "work"
         self._envelope_margins_mib: Dict[str, Dict[str, int]] = {
-            "idle": {"amd": 1024, "nvidia": 0},
-            "work": {"amd": 2560, "nvidia": 0},
+            "idle": {"amd": 2048, "nvidia": 0},
+            "work": {"amd": 2048, "nvidia": 0},
             "heavy": {"amd": 16384, "nvidia": 0},
             "gaming": {"amd": 16384, "nvidia": 0},
         }
@@ -183,6 +188,12 @@ class VramAdmission:
     def bind_activity(self, emitter: Optional[Callable[[str, Mapping[str, Any]], None]]) -> None:
         """Route admission activities to the registry's activity ring."""
         self._activity = emitter
+
+    def bind_active_engine_provider(
+        self, provider: Optional[Callable[[], Mapping[int, int]]]
+    ) -> None:
+        """Bind a provider returning live engine-used VRAM MiB per device index."""
+        self._active_engine_provider = provider
 
     def apply_settings(self, settings: Optional[Mapping[str, Any]]) -> None:
         """Live-apply the admission fields of a proxy settings mapping."""
@@ -475,13 +486,41 @@ class VramAdmission:
     def _uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
         return _uuid_index_map_impl(gpus)
 
+    def _engine_used_by_device(self) -> Dict[int, int]:
+        provider = self._active_engine_provider
+        if provider is None:
+            return {}
+        try:
+            raw = provider()
+        except Exception:  # noqa: BLE001 - fall back conservatively if provider fails
+            logger.debug("Could not read active engine VRAM usage", exc_info=True)
+            return {}
+        totals: Dict[int, int] = {}
+        if isinstance(raw, Mapping):
+            for key, value in raw.items():
+                try:
+                    totals[int(key)] = max(0, int(value or 0))
+                except (TypeError, ValueError):
+                    continue
+        return totals
+
     def _device_rows(
-        self, devices: List[Dict[str, Any]]
+        self,
+        devices: List[Dict[str, Any]],
+        *,
+        engine_used_by_device: Optional[Mapping[int, int]] = None,
     ) -> Tuple[List[Dict[str, Any]], int, int]:
+        engine_used = (
+            engine_used_by_device
+            if engine_used_by_device is not None
+            else self._engine_used_by_device()
+        )
         return _device_rows_impl(
             devices,
             reserved=self._reserved_by_device(),
             margin_for_vendor=self.effective_margin_mib,
+            engine_used_by_device=engine_used,
+            dynamic_amd_desktop=True,
         )
 
     def _reserved_by_device(self) -> Dict[int, float]:
