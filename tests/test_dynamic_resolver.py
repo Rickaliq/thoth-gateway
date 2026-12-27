@@ -164,13 +164,13 @@ def test_validate_spec_requires_explicit_hardware_id_and_warns_defaults():
         json={
             "model_id": "test-model",
             "launch_spec": {
-                "hardware_id": "gtx1070",
+                "hardware_id": "nvidia_cuda",
                 "executable": "/usr/local/bin/llama-server",
                 "argv": ["--port", {"runtime": "port"}],
             },
         },
     )
     assert r_ok.status_code == 200
-    assert r_ok.json()["hardware_id"] == "gtx1070"
+    assert r_ok.json()["hardware_id"] == "nvidia_cuda"
     assert len(r_ok.json()["warnings"]) == 2
 

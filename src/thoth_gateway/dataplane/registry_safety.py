@@ -129,13 +129,25 @@ _GPU_RESET_LOG_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _ABNORMAL_EXIT_CODES = frozenset({-6, -7, -11, 134, 135, 139})
 
+def _env_gib_bytes(name: str, default_gib: float) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return int(val * 1024**3)
+        except ValueError:
+            pass
+    return int(default_gib * 1024**3)
+
+
 _GPU_ICD_BY_TARGET: dict[str, str] = {
-    "rx6800": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
-    "gtx1070": "/usr/share/vulkan/icd.d/nvidia_icd.json",
+    "amd": os.environ.get("THOTH_AMD_VK_ICD", "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"),
+    "nvidia": os.environ.get("THOTH_NVIDIA_VK_ICD", "/usr/share/vulkan/icd.d/nvidia_icd.json"),
 }
 _GPU_VRAM_LIMIT_BYTES: dict[str, int] = {
-    "gtx1070": int(7.8 * 1024**3),
-    "rx6800": int(13.5 * 1024**3),
+    "nvidia": _env_gib_bytes("THOTH_NVIDIA_VRAM_LIMIT_GIB", 7.8),
+    "amd": _env_gib_bytes("THOTH_AMD_VRAM_LIMIT_GIB", 13.5),
 }
 
 
@@ -244,12 +256,26 @@ def _normalize_target_gpu(raw: Optional[str]) -> Optional[str]:
     val = str(raw).strip().lower().replace(" ", "").replace("-", "").replace("_", "")
     if not val or val == "auto":
         return "auto"
-    if any(tok in val for tok in ("rx6800", "6800", "amd", "radeon", "card0", "card1")):
-        return "rx6800"
-    if any(tok in val for tok in ("gtx1070", "1070", "nvidia", "cuda", "geforce")):
-        return "gtx1070"
+    if any(tok in val for tok in ("amd", "radeon", "rocm", "hip", "card0", "card1")):
+        return "amd"
+    if any(tok in val for tok in ("nvidia", "cuda", "geforce")):
+        return "nvidia"
     if val in ("both", "cpu"):
         return val
+    amd_aliases = {
+        tok.strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+        for tok in os.environ.get("THOTH_GPU_ALIAS_AMD", "").split(",")
+        if tok.strip()
+    }
+    if any(tok in val for tok in amd_aliases):
+        return "amd"
+    nvidia_aliases = {
+        tok.strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+        for tok in os.environ.get("THOTH_GPU_ALIAS_NVIDIA", "").split(",")
+        if tok.strip()
+    }
+    if any(tok in val for tok in nvidia_aliases):
+        return "nvidia"
     return None
 
 
@@ -257,10 +283,8 @@ def _normalize_cooldown_key(raw: Optional[str]) -> Optional[str]:
     if raw is None:
         return None
     norm = _normalize_target_gpu(raw)
-    if norm == "rx6800":
-        return "amd"
-    if norm == "gtx1070":
-        return "nvidia"
+    if norm in ("amd", "nvidia"):
+        return norm
     val = str(raw).strip().lower()
     return val if val else None
 
@@ -269,9 +293,9 @@ def _infer_gpu_target_from_spec(spec: LaunchSpec) -> Optional[str]:
     env_set = spec.env.set if spec.env and isinstance(spec.env.set, dict) else {}
     vk_icd = str(env_set.get("VK_ICD_FILENAMES") or "").lower()
     if "radeon_icd" in vk_icd:
-        return "rx6800"
+        return "amd"
     if "nvidia_icd" in vk_icd:
-        return "gtx1070"
+        return "nvidia"
     return None
 
 

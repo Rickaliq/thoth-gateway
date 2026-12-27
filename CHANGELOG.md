@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Architecture & Boundary Evidence Docs**: Added `docs/ARCHITECTURE.md` and `docs/evidence/boundary-gate-receipts.md` (`2ec74d2`).
 
 ### Changed
-- **One-Way `0-inference -> 0-thoth` Boundary & `VramAdmission`**: Refactored boundary enforcement and `VramAdmission` envelopes (`9737824`, tagged `inference-boundary-v1`).
+- **One-Way `control-plane -> 0-thoth` Boundary & `VramAdmission`**: Refactored boundary enforcement and `VramAdmission` envelopes (`9737824`, tagged `inference-boundary-v1`).
 - **Explicit `hardware_id` Validation**: Required explicit `hardware_id` on spec validation/ensure endpoints and surfaced default warnings (`eb3d476`).
 
 ## [0.6.2] - 2026-12-13
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Crash-Safe State Lease Store (`StateLeaseStore`)**: Durable file-backed leases (`runtime/leases/<pid>.json`) recording `model_id`, `pid`, `pgid`, `/proc/<pid>/stat` `start_ticks` (PID-reuse safe), `gateway_pid`, `ttl_seconds`, and `expires_at` across start/lease/release/stop.
 - **Linux Parent-Death Signal (`PR_SET_PDEATHSIG`)**: `ProcessRegistry._start()` sets `PR_SET_PDEATHSIG` (`SIGTERM`) via `preexec_fn` with a parent-PID race check so child engine processes are signaled immediately if the gateway dies unexpectedly.
-- **Startup & External Orphan Reconciliation**: Automatic startup `reconcile_orphans()` plus `StateLeaseStore.reap_dead_gateway_orphans()` for external watchdogs (e.g., `0-inference` Companion).
+- **Startup & External Orphan Reconciliation**: Automatic startup `reconcile_orphans()` plus `StateLeaseStore.reap_dead_gateway_orphans()` for external watchdogs (e.g., control-plane Companion).
 - **Lease Admin Endpoints**: `GET /api/admin/leases` and `POST /api/admin/leases/reconcile`.
 - **CI & Release Documentation**: Added `CHANGELOG.md`, GitHub Actions pytest CI (`.github/workflows/ci.yml`), and updated `README.md`.
 
@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] - 2026-12-11
 
 ### Added
-- **Dynamic Role Resolution**: Added `DynamicModelResolver` (`--resolver-url` / `THOTH_RESOLVER_URL`) for live `0-inference` control-plane integration.
+- **Dynamic Role Resolution**: Added `DynamicModelResolver` (`--resolver-url` / `THOTH_RESOLVER_URL`) for live control-plane integration.
 - **Role & Cache Endpoints**: Added `POST /api/roles/{role_id}/ensure-loaded` and `POST /api/admin/invalidate-cache`.
 - **Local Model Manifest**: Added `thoth.yaml` manifest for 38 local models with readable IDs.
 

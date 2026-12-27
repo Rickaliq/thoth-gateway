@@ -112,8 +112,9 @@ def test_registry_error_response_and_runtime_hud(tmp_path: Path) -> None:
     assert q_status == 429
     assert q_code == "queue_timeout"
 
-    assert _normalize_target_gpu("RX 6800") == "rx6800"
-    assert _normalize_target_gpu("GTX-1070") == "gtx1070"
+    assert _normalize_target_gpu("AMD Radeon") == "amd"
+    assert _normalize_target_gpu("NVIDIA CUDA") == "nvidia"
+    assert _normalize_target_gpu("rocm0") == "amd"
     assert _normalize_target_gpu("auto") == "auto"
     assert _normalize_target_gpu("bogus") is None
 

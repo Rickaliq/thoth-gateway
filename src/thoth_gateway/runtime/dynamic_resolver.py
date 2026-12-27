@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -55,7 +56,7 @@ def parse_role_selector(requested: str) -> tuple[str, str] | None:
 
 
 class DynamicControlPlaneProvider:
-    """Queries 0-inference (:18381) for role resolution & compiled LaunchSpecs."""
+    """Queries control plane (default :18381) for role resolution & compiled LaunchSpecs."""
 
     def __init__(
         self,
@@ -167,11 +168,11 @@ class DynamicControlPlaneProvider:
             if tok in ("--device", "-dev") and i + 1 < len(cmd):
                 dev = cmd[i + 1].strip().upper()
                 if dev.startswith("ROCM") or dev.startswith("HIP"):
-                    return "rx6800_hip"
+                    return os.environ.get("THOTH_DEFAULT_ROCM_HARDWARE_ID", "amd_hip")
                 if dev.startswith("CUDA"):
-                    return "gtx1070"
+                    return os.environ.get("THOTH_DEFAULT_CUDA_HARDWARE_ID", "nvidia_cuda")
                 if dev.startswith("VULKAN"):
-                    return "rx6800"
+                    return os.environ.get("THOTH_DEFAULT_VULKAN_HARDWARE_ID", "amd_vulkan")
         return None
 
     def resolve_model_payload(self, model_id: str) -> dict[str, Any] | None:
@@ -331,7 +332,7 @@ class DynamicControlPlaneProvider:
                                 items.append({
                                     "id": role_key,
                                     "object": "model",
-                                    "owned_by": "0-inference-role",
+                                    "owned_by": "control-plane-role",
                                 })
                         for promo in role.get("promotions") or []:
                             mid = str(promo.get("studio_model_id") or promo.get("model_id") or "").strip()
@@ -340,7 +341,7 @@ class DynamicControlPlaneProvider:
                                 items.append({
                                     "id": mid,
                                     "object": "model",
-                                    "owned_by": "0-inference-promoted",
+                                    "owned_by": "control-plane-promoted",
                                 })
             except ConnectionError:
                 pass

@@ -139,7 +139,7 @@ async def test_props_slots_source_tagging_strict_mode_and_runtime_config(tmp_pat
             cmd=[sys.executable, str(engine_py), "${PORT}", "model-b"],
             aliases=["role:vision_worker"],
             engine_id="llama_cpp",
-            hardware_id="gtx1070",
+            hardware_id="nvidia_cuda",
             canonical_role_id="vision_worker",
             config_sha256="sha_b_7890",
         ),

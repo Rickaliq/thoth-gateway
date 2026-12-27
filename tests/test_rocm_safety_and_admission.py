@@ -306,7 +306,7 @@ def test_vram_admission_mixed_vendor_per_device_margins() -> None:
 
 
 def test_rx6800_limit_and_live_applied_settings() -> None:
-    assert _GPU_VRAM_LIMIT_BYTES["rx6800"] == int(13.5 * 1024**3)
+    assert _GPU_VRAM_LIMIT_BYTES["amd"] == int(13.5 * 1024**3)
     assert "workstation_envelope" in LIVE_APPLIED_SETTINGS
 
 
@@ -503,7 +503,7 @@ def test_gpu_fault_classifier_and_cooldown_circuit_breaker() -> None:
     client = TestClient(app)
     assert len(client.get("/api/proxy").json()["gpu_cooldowns"]) == 1
 
-    r_clear = client.post("/api/admin/gpu-cooldown/clear", json={"device": "rx6800"})
+    r_clear = client.post("/api/admin/gpu-cooldown/clear", json={"device": "amd"})
     assert r_clear.status_code == 200
     assert r_clear.json()["cleared"] == ["amd"]
     assert r_clear.json()["gpu_cooldowns"] == []
