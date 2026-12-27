@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -50,9 +52,34 @@ def create_gateway_app(
     extra_setup: Optional[Callable[[FastAPI], None]] = None,
 ) -> FastAPI:
     """Build the unified single-port FastAPI application."""
-    app = FastAPI(title="thoth-gateway", version=__version__)
-    keys = key_store or KeyStore()
     proc_registry = registry
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans"):
+            # Strict contract: NEVER auto-spawn models on gateway boot.
+            # always_resident only exempts a model from idle TTL eviction
+            # after an explicit load request.
+            proc_registry.reconcile_orphans()
+        try:
+            yield
+        finally:
+            if proc_registry is not None and (
+                hasattr(proc_registry, "close")
+                or hasattr(proc_registry, "shutdown")
+                or hasattr(proc_registry, "stop_all")
+            ):
+                if hasattr(proc_registry, "close"):
+                    await proc_registry.close()
+                elif hasattr(proc_registry, "shutdown"):
+                    await proc_registry.shutdown()
+                elif hasattr(proc_registry, "stop_all"):
+                    await proc_registry.stop_all()
+                if hasattr(proc_registry, "reconcile_orphans"):
+                    proc_registry.reconcile_orphans()
+
+    app = FastAPI(title="thoth-gateway", version=__version__, lifespan=_lifespan)
+    keys = key_store or KeyStore()
     controller = layer_controller or _default_layer_controller(hook_pipeline)
     app.state.layer_controller = controller
     if dataplane is not None and getattr(dataplane, "layer_controller", None) is None:
@@ -821,30 +848,6 @@ def create_gateway_app(
 
     # Register request tracking last so it is outermost around _TurnHookMiddleware.
     app.add_middleware(_TrackRequestsMiddleware)
-
-    if proc_registry is not None and hasattr(proc_registry, "reconcile_orphans"):
-        @app.on_event("startup")
-        async def _reconcile_orphans_on_startup() -> None:
-            # Strict contract: NEVER auto-spawn models on gateway boot.
-            # always_resident only exempts a model from idle TTL eviction
-            # after an explicit load request.
-            proc_registry.reconcile_orphans()
-
-    if proc_registry is not None and (
-        hasattr(proc_registry, "close")
-        or hasattr(proc_registry, "shutdown")
-        or hasattr(proc_registry, "stop_all")
-    ):
-        @app.on_event("shutdown")
-        async def _shutdown_registry() -> None:
-            if hasattr(proc_registry, "close"):
-                await proc_registry.close()
-            elif hasattr(proc_registry, "shutdown"):
-                await proc_registry.shutdown()
-            elif hasattr(proc_registry, "stop_all"):
-                await proc_registry.stop_all()
-            if hasattr(proc_registry, "reconcile_orphans"):
-                proc_registry.reconcile_orphans()
 
     if dataplane is not None:
         app.mount("/", dataplane)
