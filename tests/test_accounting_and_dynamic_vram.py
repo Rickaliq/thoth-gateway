@@ -139,3 +139,48 @@ async def test_active_engine_provider_prevents_double_counting_loaded_model() ->
     assert last["devices"][0]["margin_mib"] == 2048
     assert last["available_mib"] == 1820
     vram.release(tok)
+
+
+@pytest.mark.asyncio
+async def test_runtime_lanes_exposes_per_engine_vram_fields() -> None:
+    from thoth_gateway.dataplane.registry import Generation
+
+    async def _noop_factory(_model_id: str):
+        raise AssertionError("unused")
+
+    reg = ProcessRegistry(_noop_factory)
+    fake_proc = SimpleNamespace(pid=22334, poll=lambda: None, returncode=None)
+    gen = Generation(
+        "qwen4-test",
+        "r1",
+        19001,
+        fake_proc,
+        is_rocm=True,
+        gpu_cooldown_key="amd",
+        hardware_id="rx6800_hip",
+        device="ROCm0",
+    )
+    gen.ready = True
+    gen.vram = {
+        "estimate_mib": 12544,
+        "observed_mib": 12800,
+        "devices": [{"index": 0, "used_mib": 13600, "delta_mib": 12800}],
+    }
+    reg._active["qwen4-test"] = gen
+
+    dataplane = StudioDataPlane(registry=reg, resolve_model=lambda _m: None)
+    app = create_gateway_app(registry=reg, dataplane=dataplane)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.get("/api/runtime/lanes")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert len(payload["running"]) == 1
+        row = payload["running"][0]
+        assert row["hardware_id"] == "rx6800_hip"
+        assert row["vram_used_mib"] == 12800
+        assert row["vram_used_gib"] == 12.5
+        assert row["estimated_vram_gib"] == 12.25
+    finally:
+        await dataplane.close()

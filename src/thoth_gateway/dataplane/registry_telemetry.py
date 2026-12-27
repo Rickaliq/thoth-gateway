@@ -121,6 +121,33 @@ def _loading_progress(line: str) -> float | None:
     return None
 
 
+def _generation_vram_fields(vram_doc: Any) -> tuple[int | None, float | None, float | None]:
+    """Derive flat MiB/GiB VRAM fields from a generation's vram observation dict."""
+    if not isinstance(vram_doc, dict):
+        return None, None, None
+    observed_mib: int | None = None
+    raw_obs = vram_doc.get("observed_mib")
+    if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and raw_obs >= 0:
+        observed_mib = int(raw_obs)
+    elif isinstance(vram_doc.get("devices"), list) and vram_doc["devices"]:
+        total_delta = 0
+        for dev in vram_doc["devices"]:
+            if isinstance(dev, dict) and dev.get("delta_mib") is not None:
+                try:
+                    total_delta += max(0, int(dev["delta_mib"]))
+                except (TypeError, ValueError):
+                    continue
+        observed_mib = total_delta
+    observed_gib = round(observed_mib / 1024.0, 2) if observed_mib is not None else None
+    raw_est = vram_doc.get("estimate_mib")
+    estimated_gib = (
+        round(float(raw_est) / 1024.0, 2)
+        if isinstance(raw_est, (int, float)) and not isinstance(raw_est, bool) and raw_est > 0
+        else None
+    )
+    return observed_mib, observed_gib, estimated_gib
+
+
 def describe_generation(item: Any) -> dict[str, Any]:
     exited = item.process.poll()
     ready = item.ready and exited is None and not item._terminated
@@ -157,6 +184,7 @@ def describe_generation(item: Any) -> dict[str, Any]:
         return tokens / seconds
 
     lifetime_rate = item.output_tokens / max(0.001, now_wall - item.stats_since)
+    vram_used_mib, vram_used_gib, estimated_vram_gib = _generation_vram_fields(item.vram)
     return {
         "model": item.model_id,
         "engine": item.engine_id,
@@ -175,6 +203,9 @@ def describe_generation(item: Any) -> dict[str, Any]:
         "failure_reason": item.failure_reason,
         "log_truncated_bytes": item.log_truncated_bytes,
         "vram": item.vram,
+        "vram_used_mib": vram_used_mib,
+        "vram_used_gib": vram_used_gib,
+        "estimated_vram_gib": estimated_vram_gib,
         "loading_progress": item.loading_progress,
         "draining": item.draining,
         "inflight": item.inflight,
