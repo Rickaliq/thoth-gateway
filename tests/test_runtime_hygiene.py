@@ -274,3 +274,33 @@ def test_invalidate_hw_probe_cache_clears_module_cache() -> None:
     r3 = probe_all_gpus_cached(ttl_seconds=60.0, probe_fn=_fake_probe)
     assert calls == 2
     assert r3["gpus"][0]["used_mib"] == 700
+
+
+@pytest.mark.asyncio
+async def test_unmatched_api_probes_return_local_404_without_inflating_client_errors() -> None:
+    async def _factory(model_id: str):
+        return _make_spec(model_id), "rev1", None
+
+    registry = ProcessRegistry(_factory, idle_ttl=60.0)
+    dataplane = StudioDataPlane(registry=registry, resolve_model=lambda _m: None)
+    app = create_gateway_app(registry=registry, dataplane=dataplane)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        text=True,
+        start_new_session=True,
+    )
+    gen = Generation("active-model", "rev1", 65202, proc, is_rocm=False)
+    gen.ready = True
+    registry._active["active-model"] = gen
+    registry._generations[proc.pid] = gen
+
+    try:
+        client = TestClient(app)
+        for probe_path in ("/api/gpu-info", "/api/models/foo/budget"):
+            resp = client.get(probe_path)
+            assert resp.status_code == 404
+            assert resp.json() == {"error": "not_found", "path": probe_path}
+        assert gen.client_error_count == 0
+    finally:
+        await registry.close()

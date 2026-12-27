@@ -495,6 +495,34 @@ class StudioDataPlane:
         scope["studio.identity"] = identity
         if await self._admin_route(send, receive, scope, method, path, origin, admin=admin):
             return
+        if (
+            path.startswith("/api/")
+            and path
+            not in (
+                "/api/chat",
+                "/api/generate",
+                "/api/tags",
+                "/api/show",
+                "/api/embed",
+                "/api/embeddings",
+                "/api/ps",
+                "/api/version",
+                "/api/pull",
+                "/api/push",
+                "/api/create",
+                "/api/copy",
+                "/api/delete",
+            )
+            and not path.startswith("/api/blobs/")
+        ):
+            trace["error"] = "not_found"
+            await _json_response(
+                send,
+                404,
+                {"error": "not_found", "path": path},
+                origin=origin,
+            )
+            return
 
         if scope.get("studio.overloaded"):
             trace["error"] = "queue_full"
