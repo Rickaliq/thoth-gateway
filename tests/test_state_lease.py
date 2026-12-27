@@ -1,7 +1,6 @@
 """Tests for crash-safe state leases, PR_SET_PDEATHSIG, and startup/shutdown hooks."""
 from __future__ import annotations
 
-import asyncio
 import os
 import subprocess
 import sys
@@ -12,13 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from thoth_gateway.dataplane.registry import ProcessRegistry, _make_pdeathsig_preexec
 from thoth_gateway.dataplane.state_lease import (
     StateLeaseStore,
     pid_alive,
     read_proc_start_ticks,
 )
-from thoth_gateway.runtime.launch_spec import LaunchSpec
 from thoth_gateway.server import create_gateway_app
 
 

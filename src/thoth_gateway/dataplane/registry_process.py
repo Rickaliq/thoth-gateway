@@ -11,13 +11,20 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Optional
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 
-from thoth_gateway.dataplane.registry_safety import RegistryError
-from thoth_gateway.dataplane.registry_telemetry import _loading_progress
-from thoth_gateway.runtime.launch_spec import LaunchSpec
+from thoth_gateway.dataplane.registry_safety import (
+    RegistryError,
+    _infer_gpu_target_from_spec,
+)
+from thoth_gateway.dataplane.registry_telemetry import _loading_progress, redact_runtime_env
+from thoth_gateway.dataplane.ring import EventRing
+from thoth_gateway.runtime.launch_spec import LaunchSpec, launch_device_target
 
 _PR_SET_PDEATHSIG = 1
 _LIBC = None
@@ -35,7 +42,304 @@ if sys.platform.startswith("linux"):
 ENGINES_WITHOUT_HEALTH_ROUTE: frozenset[str] = frozenset({"koboldcpp"})
 
 
-def _make_pdeathsig_preexec(parent_pid: int) -> Optional[Callable[[], None]]:
+@dataclass
+class Generation:
+    model_id: str
+    revision: str
+    port: int
+    process: subprocess.Popen[str]
+    engine_id: str = ""
+    engine_install_id: str = ""
+    created_at: float = field(default_factory=time.time)
+    stats_since: float = field(default_factory=time.time)
+    ready: bool = False
+    loading_progress: float | None = None
+    draining: bool = False
+    inflight: int = 0
+    request_count: int = 0
+    error_count: int = 0
+    client_error_count: int = 0
+    server_error_count: int = 0
+    input_bytes: int = 0
+    output_bytes: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    input_tokens_cached: int = 0
+    input_tokens_cache_known: int = 0
+    confirmed_requests: int = 0
+    partial_requests: int = 0
+    cache_known_requests: int = 0
+    latency_total_ms: float = 0.0
+    latency_samples: EventRing[float] = field(default_factory=lambda: EventRing(1000))
+    ttft_samples: EventRing[float] = field(default_factory=lambda: EventRing(1000))
+    decode_samples: EventRing[float] = field(default_factory=lambda: EventRing(1000))
+    # Completion-attributed output increments for explicit rolling windows.
+    output_events: deque[tuple[float, int]] = field(default_factory=deque)
+    last_used: float = field(default_factory=time.monotonic)
+    logs: EventRing[str] = field(default_factory=lambda: EventRing(2000))
+    exit_code: int | None = None
+    failure_reason: str | None = None
+    log_truncated_bytes: int = 0
+    # Additive GPU observation: filled by the admission observer once the
+    # generation is ready, and by admission itself for the selected devices.
+    vram: dict[str, Any] | None = None
+    # Opaque VRAM-admission reservation; released on terminate (and at ready
+    # observation, when the probe already reflects the loaded model).
+    admission_token: Any | None = field(default=None, repr=False)
+    lease_expires_at: float | None = None
+    lease_owner: str | None = None
+    always_resident: bool = False
+    ttl_seconds: float | None = None
+    health_path: str | None = None
+    is_rocm: bool = False
+    gpu_cooldown_key: str | None = None
+    vram_used_paths: list[str] = field(default_factory=list)
+    vram_baseline_mib: int | None = None
+    launched_argv: list[str] = field(default_factory=list)
+    launched_env: dict[str, str] = field(default_factory=dict)
+    launched_env_unset: list[str] = field(default_factory=list)
+    config_sha256: str = ""
+    hardware_id: str = ""
+    canonical_role_id: str = ""
+    device: str = ""
+    _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
+    _terminated: bool = False
+    _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _watch_task: asyncio.Task | None = field(default=None, repr=False)
+    _drained: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _log_tasks: list[asyncio.Task[None]] = field(default_factory=list, repr=False)
+
+    @property
+    def upstream(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+def remove_failed_generation(
+    failed: dict[str, Generation],
+    active: Mapping[str, Generation],
+    starting: Mapping[str, Generation],
+    generations: dict[int, Generation],
+    model_id: str,
+) -> bool:
+    """Forget a terminal failed generation and reset the status it contributed."""
+    generation = failed.get(model_id)
+    if generation is None:
+        return False
+    if generation.process.poll() is None:
+        return False
+    if active.get(model_id) is generation or starting.get(model_id) is generation:
+        return False
+    failed.pop(model_id, None)
+    generations.pop(generation.process.pid, None)
+    generation.failure_reason = None
+    generation.exit_code = None
+    generation.ready = False
+    generation.loading_progress = None
+    generation.draining = False
+    generation._terminated = True
+    generation.log_truncated_bytes = 0
+    generation.logs.clear()
+    generation._partial_log.clear()
+    return True
+
+
+async def resolve_launch_spec(
+    model_id: str,
+    spec_overrides: Mapping[str, dict[str, Any]],
+    launch_factory: Callable[[str], Any],
+) -> tuple[LaunchSpec, str, str | None]:
+    """Resolve a LaunchSpec from an override document or the launch factory."""
+    override = spec_overrides.get(model_id)
+    override_doc = override.get("launch_spec") if isinstance(override, dict) else None
+    if isinstance(override_doc, dict) and override_doc.get("executable"):
+        spec = LaunchSpec.from_document(override_doc)
+        revision = str((override or {}).get("config_sha256") or "override")
+        spec.config_sha256 = str((override or {}).get("config_sha256") or "")
+        if override_doc.get("hardware_id") and not getattr(spec, "hardware_id", ""):
+            spec.hardware_id = str(override_doc.get("hardware_id") or "")
+        if override_doc.get("canonical_role_id") and not getattr(spec, "canonical_role_id", ""):
+            spec.canonical_role_id = str(override_doc.get("canonical_role_id") or "")
+        return spec, revision, None
+    return await launch_factory(model_id)
+
+
+def prepare_spawn_argv_env(
+    spec: LaunchSpec,
+    port: int,
+    artifact_dir: str | None,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve launch argv placeholders and merge environment overrides."""
+    argv = [_resolve_arg(item, port, artifact_dir) for item in spec.argv]
+    env = dict(os.environ)
+    env.update({key: str(value) for key, value in spec.env.set.items()})
+    for key in spec.env.unset:
+        env.pop(key, None)
+    return argv, env
+
+
+def build_spawned_generation(
+    spec: LaunchSpec,
+    revision: str,
+    port: int,
+    process: subprocess.Popen[str],
+    argv: list[str],
+    *,
+    target: Any | None = None,
+    admission_token: Any | None = None,
+    is_resident: bool = False,
+    vram_used_paths: list[str] | None = None,
+    vram_baseline_mib: int | None = None,
+) -> Generation:
+    """Construct a Generation record for a newly spawned engine process."""
+    resolved_target = target if target is not None else launch_device_target(spec)
+    resolved_device = (
+        resolved_target.device_arg
+        or _infer_gpu_target_from_spec(spec)
+        or (
+            f"{resolved_target.vendor}:{','.join(resolved_target.tokens)}"
+            if resolved_target.vendor and resolved_target.tokens
+            else (resolved_target.vendor or resolved_target.backend)
+        )
+    )
+    return Generation(
+        spec.model_id,
+        revision,
+        port,
+        process,
+        spec.engine_id,
+        engine_install_id=getattr(spec, "engine_install_id", "") or "",
+        admission_token=admission_token,
+        always_resident=is_resident,
+        health_path=getattr(spec, "health_path", None) or None,
+        is_rocm=resolved_target.is_rocm,
+        gpu_cooldown_key=resolved_target.vendor if resolved_target.vendor in ("amd", "nvidia") else None,
+        vram_used_paths=list(vram_used_paths or []),
+        vram_baseline_mib=vram_baseline_mib,
+        launched_argv=[str(spec.executable), *[str(a) for a in argv]],
+        launched_env=redact_runtime_env(
+            spec.env.set if spec.env and isinstance(spec.env.set, Mapping) else {}
+        ),
+        launched_env_unset=list(spec.env.unset if spec.env and spec.env.unset else ()),
+        config_sha256=str(
+            getattr(spec, "config_sha256", "")
+            or (revision if revision not in ("manifest", "override") else "")
+        ),
+        hardware_id=str(getattr(spec, "hardware_id", "") or ""),
+        canonical_role_id=str(getattr(spec, "canonical_role_id", "") or ""),
+        device=str(resolved_device or ""),
+    )
+
+
+async def terminate_and_cleanup_generation(
+    generation: Generation,
+    *,
+    killpg_fn: Callable[[int, int], Any],
+    is_closed: Callable[[], bool],
+    inspect_fault_fn: Callable[[Generation], Any],
+    wait_vram_settled_fn: Callable[[Generation], Any],
+    generations: dict[int, Generation],
+    lease_store: Any | None,
+    starting: dict[str, Generation],
+    active: dict[str, Generation],
+    release_admission_fn: Callable[[Any | None], None],
+    emit_fn: Callable[[str, Generation], None],
+) -> None:
+    """Terminate *generation*'s process group, join tasks, settle VRAM, and release state."""
+    async with generation._terminate_lock:
+        if generation._terminated:
+            return
+        process = generation.process
+        await terminate_process_group(process, killpg_fn=killpg_fn)
+        generation.exit_code = process.returncode
+        generation._terminated = True
+        generation.ready = False
+        if generation._log_tasks:
+            await asyncio.wait(generation._log_tasks, timeout=0.1)
+        for task in generation._log_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*generation._log_tasks, return_exceptions=True)
+        watch = generation._watch_task
+        if watch and watch is not asyncio.current_task() and not watch.done():
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+        if not generation.draining and not is_closed():
+            inspect_fault_fn(generation)
+        if generation.is_rocm:
+            await wait_vram_settled_fn(generation)
+        generations.pop(process.pid, None)
+        if lease_store is not None:
+            lease_store.remove_lease(process.pid)
+        if starting.get(generation.model_id) is generation:
+            starting.pop(generation.model_id, None)
+        if active.get(generation.model_id) is generation:
+            active.pop(generation.model_id, None)
+        release_admission_fn(generation.admission_token)
+        generation.admission_token = None
+        emit_fn("failed" if generation.failure_reason else "stopped", generation)
+
+
+async def watch_generation_exit(
+    generation: Generation,
+    *,
+    is_closed: Callable[[], bool],
+    inspect_fault_fn: Callable[..., Any],
+    remember_failure_fn: Callable[[Generation], None],
+    active: dict[str, Generation],
+    emit_fn: Callable[[str, Generation], None],
+    terminate_fn: Callable[[Generation], Any],
+) -> None:
+    """Monitor a generation process and trigger fault handling on unexpected exit."""
+    while generation.process.poll() is None:
+        await asyncio.sleep(0.05)
+    generation.exit_code = generation.process.returncode
+    if not generation.draining and not is_closed():
+        generation.failure_reason = f"Engine exited unexpectedly (code {generation.exit_code})"
+        inspect_fault_fn(generation, hint=generation.failure_reason)
+        remember_failure_fn(generation)
+        if active.get(generation.model_id) is generation:
+            active.pop(generation.model_id, None)
+        emit_fn("exited", generation)
+        await terminate_fn(generation)
+
+
+async def drain_and_stop_generation(
+    generation: Generation,
+    *,
+    drain_timeout: float,
+    emit_fn: Callable[[str, Generation], None],
+    terminate_fn: Callable[[Generation], Any],
+) -> None:
+    """Wait for inflight requests to drain (up to *drain_timeout*) and then terminate."""
+    if generation.inflight:
+        generation._drained.clear()
+        try:
+            await asyncio.wait_for(generation._drained.wait(), drain_timeout)
+        except asyncio.TimeoutError:
+            emit_fn("drain_timeout", generation)
+    await terminate_fn(generation)
+
+
+def cancel_and_remember_failed(
+    generation: Generation,
+    exc: BaseException,
+    *,
+    inspect_fault_fn: Callable[..., Any],
+    remember_failure_fn: Callable[[Generation], None],
+    starting: dict[str, Generation],
+    model_id: str,
+) -> None:
+    """Record startup failure or mark cancelled startup draining and remove from starting."""
+    if not isinstance(exc, asyncio.CancelledError):
+        generation.failure_reason = str(exc)[:512] or type(exc).__name__
+        inspect_fault_fn(generation, hint=generation.failure_reason)
+        remember_failure_fn(generation)
+    else:
+        generation.draining = True
+    starting.pop(model_id, None)
+
+
+def _make_pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
     """Return a preexec_fn that delivers SIGTERM to the child if the parent dies."""
     libc = _LIBC
     if libc is None:
@@ -58,7 +362,7 @@ def _free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _resolve_arg(item: object, port: int, artifact_dir: Optional[str]) -> str:
+def _resolve_arg(item: object, port: int, artifact_dir: str | None) -> str:
     if isinstance(item, str):
         return item
     if isinstance(item, Mapping) and item.get("runtime") == "port":
@@ -81,7 +385,7 @@ def spawn_engine_process(
     env: dict[str, str],
     *,
     popen_fn: Callable[..., subprocess.Popen[str]],
-    preexec_fn: Optional[Callable[[], None]],
+    preexec_fn: Callable[[], None] | None,
 ) -> subprocess.Popen[str]:
     """Spawn an engine subprocess using the caller-provided Popen binding."""
     return popen_fn(
@@ -151,7 +455,7 @@ def record_log_line(
     *,
     partial: bool = False,
     commit: bool = True,
-    emit_fn: Optional[Callable[[str, Any], None]] = None,
+    emit_fn: Callable[[str, Any], None] | None = None,
 ) -> None:
     clean = line.rstrip()
     if partial and not clean:

@@ -14,11 +14,10 @@ Internal implementation is decomposed across cohesive submodules:
 from __future__ import annotations
 
 import asyncio
-import json
 import time
-import uuid
+from collections.abc import Callable
 from http.cookiejar import CookieJar
-from typing import Any, Callable, Optional
+from typing import Any
 
 import httpx
 
@@ -40,23 +39,18 @@ from thoth_gateway.dataplane.compat_routes import (
 )
 from thoth_gateway.dataplane.cors import cors_headers, cors_preflight
 from thoth_gateway.dataplane.http_helpers import (
+    DEFAULT_MAX_BODY_BYTES,
+    STRIPPED_ROUTE_PREFIXES,
     Authorizer,
     BodyTooLarge,
     CatalogProvider,
-    DEFAULT_MAX_BODY_BYTES,
     ModelAuthorizer,
     ModelResolver,
     NoUpstreamCookieStorage,
     RequestDisconnected,
     ResolvedModel,
-    STRIPPED_ROUTE_PREFIXES,
-    _LANDING,
-    _UI_COOKIE,
-    _is_strict_props,
-    _json_body,
     _json_response,
     _landing_page,
-    _late_error,
     _model_route,
     _prepare_body,
     _query_key,
@@ -65,30 +59,21 @@ from thoth_gateway.dataplane.http_helpers import (
     _redirect_with_ui_cookie,
     _requested_model,
     _requested_stream,
-    _rewrite_html_base,
-    _safe_upstream_headers,
-    _send_response_start,
-    _strip_credential_pairs,
     _strip_version_prefix,
-    _ui_cookie_grants,
     _ui_cookie_value,
-)
-from thoth_gateway.dataplane.observation import (
-    PROTOCOL_UNKNOWN,
-    SCHEMA_VERSION,
-    finalize_observation,
 )
 from thoth_gateway.dataplane.proxy_stream import proxy_upstream
 from thoth_gateway.dataplane.registry import ProcessRegistry, RegistryError
-from thoth_gateway.dataplane.tokenization import count_input, count_route_supported
 from thoth_gateway.dataplane.trace_helpers import (
     _engine_build_label,
     _protocol_for_request,
     _sequence_scope,
-    _sync_observer,
-    _touch_output_timing,
-    _usage_tokens,
+    admit_and_reserve_accounting,
     budget_request_body,
+    finalize_request_trace,
+    is_control_path,
+    new_request_trace,
+    reconcile_engine_token_count,
 )
 from thoth_gateway.dataplane.transport import UpstreamTransport
 
@@ -114,15 +99,15 @@ class StudioDataPlane:
         self,
         registry: ProcessRegistry,
         resolve_model: ModelResolver,
-        authorize: Optional[Authorizer] = None,
-        catalog: Optional[CatalogProvider] = None,
+        authorize: Authorizer | None = None,
+        catalog: CatalogProvider | None = None,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
-        authorize_admin: Optional[Authorizer] = None,
-        verify_token: Optional[Callable[[str], bool]] = None,
-        global_concurrency: Optional[int] = None,
+        authorize_admin: Authorizer | None = None,
+        verify_token: Callable[[str], bool] | None = None,
+        global_concurrency: int | None = None,
         queue_timeout: float = 30.0,
-        request_timeout: Optional[float] = None,
-        authorize_model: Optional[ModelAuthorizer] = None,
+        request_timeout: float | None = None,
+        authorize_model: ModelAuthorizer | None = None,
         accounting: Accounting | None = None,
         identity_resolver: Callable | None = None,
         resolve_in_executor: bool = False,
@@ -135,7 +120,7 @@ class StudioDataPlane:
         history_max_rows: int = 100000,
         default_output_tokens: int = 4096,
         capture_request_payloads: bool = False,
-        layer_controller: Optional[Any] = None,
+        layer_controller: Any | None = None,
     ) -> None:
         self.accounting = accounting
         self.identity_resolver = identity_resolver
@@ -211,77 +196,19 @@ class StudioDataPlane:
 
     async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         path = scope.get("path", "/")
-        control = path in {
-            "/",
-            "/index.html",
-            "/health",
-            "/wol-health",
-            "/ui",
-            "/ui/",
-            "/running",
-            "/unload",
-            "/api/models",
-            "/api/models/unload",
-            "/api/profiles",
-            "/api/engines",
-            "/api/version",
-            "/api/events",
-            "/api/events/logs",
-        }
-        control |= path in ("/models", "/v1/models") and scope.get("method") == "GET"
-        control |= path in _COMPAT_DISCOVERY_PATHS and scope.get("method") in ("GET", "HEAD")
-        control |= path == "/api/show" and scope.get("method") == "POST"
-        control |= path.startswith(_COMPAT_MODEL_PREFIX) and scope.get("method") in (
-            "GET",
-            "HEAD",
+        control = is_control_path(
+            scope,
+            path,
+            compat_discovery_paths=_COMPAT_DISCOVERY_PATHS,
+            compat_model_prefix=_COMPAT_MODEL_PREFIX,
         )
-        control |= path.startswith("/api/models/unload/") or (
-            path.startswith("/api/models/")
-            and (path.endswith("/logs") or path.endswith("/runtime-config"))
-        )
-        control |= path == "/slots" and scope.get("method") in ("GET", "HEAD") and _is_strict_props(scope)
-        control |= path == "/api/profiles/active" and scope.get("method") == "PUT"
         observed = scope.get("type") == "http" and scope.get("method") != "OPTIONS" and not control
         if not observed:
             return await self._handle(scope, receive, send)
         if self.accounting and (self._flush_task is None or self._flush_task.done()):
             self._flush_task = asyncio.create_task(self._flush_history())
         started = time.monotonic()
-        trace = {
-            "id": uuid.uuid4().hex,
-            "schema_version": SCHEMA_VERSION,
-            "started_at": time.time(),
-            "state": "received",
-            "method": scope.get("method"),
-            "path": path[:4096],
-            "input_bytes": 0,
-            "output_bytes": 0,
-            "input_tokens": None,
-            "output_tokens": None,
-            "usage_source": "unknown",
-            "usage_status": "missing",
-            "usage_complete": False,
-            "observation_reasons": [],
-            "queue_ms": 0.0,
-            "loading_ms": 0.0,
-            "ttft_ms": None,
-            "first_byte_ms": None,
-            "first_output_ms": None,
-            "last_output_ms": None,
-            "first_visible_text_ms": None,
-            "terminal_ms": None,
-            "output_interval_ms": None,
-            "generation_ms": None,
-            "proxy_decode_tokens_per_second": None,
-            "output_tokens_per_second": None,
-            "request_effective_tokens_per_second": None,
-            "decode_rate_quality": None,
-            "sequence_scope": "single",
-            "output_event_count": 0,
-            "status": 0,
-            "requested_stream": None,
-            "response_transport": "",
-        }
+        trace = new_request_trace(scope, path)
         scope = {**scope, "studio.trace": trace, "studio.started": started}
         self._observed_count += 1
         if self.accounting:
@@ -394,78 +321,7 @@ class StudioDataPlane:
             work.cancel()
             watcher.cancel()
             await asyncio.gather(work, watcher, return_exceptions=True)
-            trace["completed_at"] = time.time()
-            trace["latency_ms"] = (time.monotonic() - started) * 1000
-            if trace.get("first_byte_ms") is not None:
-                trace["response_streaming_ms"] = max(
-                    0, trace["latency_ms"] - trace["first_byte_ms"]
-                )
-            dispatched = bool(trace.get("dispatched"))
-            observation = finalize_observation(
-                engine=str(trace.get("engine") or ""),
-                engine_revision=str(trace.get("engine_revision") or ""),
-                engine_build=str(trace.get("engine_build") or ""),
-                protocol=str(trace.get("protocol") or PROTOCOL_UNKNOWN),
-                input_total=trace.get("observed_input_tokens"),
-                input_cached=trace.get("observed_input_cached"),
-                input_cache_write=trace.get("observed_input_cache_write"),
-                input_processed=trace.get("observed_input_processed"),
-                output_total=trace.get("observed_output_tokens"),
-                output_reasoning=trace.get("observed_output_reasoning"),
-                native_timing=trace.get("native_timing"),
-                usage_reported=bool(trace.get("usage_reported")),
-                usage_authoritative=bool(trace.get("usage_authoritative")),
-                output_authoritative=bool(trace.get("output_authoritative")),
-                preflight_input=trace.get("counted_input_tokens"),
-                reserved_input=trace.get("input_reserved"),
-                reserved_output=trace.get("output_reserved"),
-                observed_input=trace.get("observed_input_tokens"),
-                observed_output=trace.get("observed_output_tokens"),
-                dispatched=dispatched,
-                transport_complete=bool(trace.get("transport_complete")),
-                structural_complete=bool(trace.get("structural_complete")),
-                terminal_kind=str(trace.get("terminal_kind") or "none"),
-                terminal_error=bool(trace.get("terminal_error")),
-                error_after_usage=bool(trace.get("error_after_usage")),
-                reasons=[
-                    *trace.get("observer_reasons", []),
-                    *(["upstream_error"] if trace.get("error") and dispatched else []),
-                ],
-                first_output_ms=trace.get("first_output_ms"),
-                last_output_ms=trace.get("last_output_ms"),
-                first_visible_text_ms=trace.get("first_visible_text_ms"),
-                terminal_ms=trace.get("terminal_ms"),
-                ttft_ms=trace.get("ttft_ms"),
-                first_byte_ms=trace.get("first_byte_ms"),
-                latency_ms=trace["latency_ms"],
-                output_event_count=int(trace.get("output_event_count") or 0),
-                bundled_output_events=bool(trace.get("bundled_output_events")),
-                sequence_scope=str(trace.get("sequence_scope") or "single"),
-                requested_stream=trace.get("requested_stream"),
-                response_transport=str(trace.get("response_transport") or ""),
-            )
-            trace.update(observation)
-            trace.pop("phase_started_at", None)
-            if dispatched and trace.get("usage_status") in ("partial", "missing"):
-                unresolved = [
-                    name
-                    for name, value in (
-                        ("input", trace.get("input_tokens")),
-                        ("output", trace.get("output_tokens")),
-                    )
-                    if value is None
-                ]
-                if unresolved:
-                    trace["retained_charge_reason"] = (
-                        "Unknown " + " and ".join(unresolved) + " token count retained"
-                    )
-            if not dispatched:
-                trace.update(
-                    input_tokens=0,
-                    output_tokens=0,
-                    usage_source="not_dispatched",
-                    usage_status="not_dispatched",
-                )
+            dispatched = finalize_request_trace(trace, started)
             if trace.get("reserved"):
                 settlement = (
                     trace["id"],
@@ -805,136 +661,20 @@ class StudioDataPlane:
             and not identity.get("internal")
             and not identity.get("anonymous")
         ):
-            admission_started = time.monotonic()
-            try:
-                ui_asset = method in ("GET", "HEAD") and path.startswith("/ui/")
-                if ui_asset:
-                    safe_ui = upstream_path in (
-                        "/",
-                        "/index.html",
-                        "/props",
-                        "/health",
-                        "/v1/models",
-                        "/models",
-                    ) or upstream_path.endswith(
-                        (
-                            ".js",
-                            ".css",
-                            ".ico",
-                            ".svg",
-                            ".png",
-                            ".jpg",
-                            ".woff",
-                            ".woff2",
-                            ".map",
-                            ".html",
-                        )
-                    )
-                    limited = any(
-                        identity.get(name)
-                        for name in (
-                            "input_tokens_per_minute",
-                            "output_tokens_per_minute",
-                            "daily_token_budget",
-                            "monthly_token_budget",
-                            "max_output_tokens",
-                        )
-                    )
-                    if limited and not safe_ui:
-                        raise AdmissionError(
-                            "This UI GET endpoint cannot be token-accounted",
-                            "unsupported_accounting",
-                            400,
-                        )
-                    estimate = output_reservation = 0
-                else:
-                    token_limited = any(
-                        identity.get(name)
-                        for name in (
-                            "input_tokens_per_minute",
-                            "output_tokens_per_minute",
-                            "daily_token_budget",
-                            "monthly_token_budget",
-                        )
-                    )
-                    needs_count = token_limited and count_route_supported(
-                        resolved.engine_id, upstream_path
-                    )
-                    if (
-                        token_limited
-                        and identity.get("token_accounting") == "exact"
-                        and not needs_count
-                    ):
-                        raise AdmissionError(
-                            "This engine has no exact token-count adapter",
-                            "exact_token_count_unavailable",
-                            503,
-                        )
-                    trace["input_reserved_source"] = (
-                        "pending_engine_count" if needs_count else "byte_estimate"
-                    )
-                    body, estimate, output_reservation = self._budget_body(
-                        body,
-                        identity,
-                        upstream_path,
-                        engine_count=needs_count,
-                        engine=resolved.engine_id,
-                    )
-                bounded_admission = any(
-                    identity.get(name)
-                    for name in (
-                        "rate_limit_per_minute",
-                        "input_tokens_per_minute",
-                        "output_tokens_per_minute",
-                        "daily_token_budget",
-                        "monthly_token_budget",
-                        "max_concurrent_requests",
-                    )
-                )
-                if not bounded_admission:
-                    # No allowance can be overspent. Record usage with the
-                    # batched history transaction instead of syncing a zero
-                    # reservation before every unlimited request.
-                    reservation = {"input_reserved": 0, "output_reserved": 0}
-                    trace.update(
-                        reservation,
-                        accounting_mode="batched_usage",
-                        admission_ms=(time.monotonic() - admission_started) * 1000,
-                    )
-                else:
-                    admission = asyncio.create_task(
-                        self.accounting.reserve_async(
-                            trace["id"], identity, estimate, output_reservation
-                        )
-                    )
-                    try:
-                        reservation = await asyncio.shield(admission)
-                    except asyncio.CancelledError:
-                        # A worker-thread transaction cannot be cancelled. Wait for
-                        # its result so the outer finally can release its charge.
-                        try:
-                            reservation = await admission
-                        except Exception:
-                            raise asyncio.CancelledError() from None
-                        trace.update(reservation, reserved=True)
-                        raise
-                    trace.update(
-                        reservation,
-                        reserved=True,
-                        admission_ms=(time.monotonic() - admission_started) * 1000,
-                    )
-                scope["studio.limit_headers"] = _quota_headers(trace)
-            except AdmissionError as exc:
-                trace["error"] = exc.code
-                await _json_response(
-                    send,
-                    exc.status,
-                    {"error": str(exc), "code": exc.code},
-                    origin=origin,
-                    extra_headers=[(b"retry-after", str(exc.retry_after).encode())]
-                    if exc.status == 429
-                    else [],
-                )
+            rejected, body, needs_count = await admit_and_reserve_accounting(
+                self,
+                scope,
+                trace,
+                body,
+                identity,
+                resolved,
+                upstream_path,
+                method,
+                path,
+                send,
+                origin,
+            )
+            if rejected:
                 return
         global_slot = model_slot = False
         generation = None
@@ -998,53 +738,8 @@ class StudioDataPlane:
                 state="forwarding",
             )
             if needs_count:
-                trace["state"] = "counting"
-                count_started = time.monotonic()
-                counted = await count_input(
-                    self.client,
-                    generation.upstream,
-                    resolved.engine_id,
-                    upstream_path,
-                    json.loads(body),
-                    revision=str(
-                        getattr(generation, "engine_install_id", "")
-                        or getattr(generation, "revision", "")
-                        or ""
-                    ),
-                )
-                if counted is None:
-                    if identity.get("token_accounting") == "exact":
-                        raise AdmissionError(
-                            "Installed engine does not support exact counts for this request",
-                            "exact_token_count_unavailable",
-                            503,
-                        )
-                    # Text fallback is visible. Complex/stateful requests still
-                    # fail closed unless the engine counted the actual context.
-                    _, exact_input, _ = self._budget_body(
-                        body, identity, upstream_path, engine=resolved.engine_id
-                    )
-                    trace["input_reserved_source"] = "byte_estimate"
-                else:
-                    exact_input = counted.tokens
-                    trace["input_reserved_source"] = "engine"
-                    trace["counted_input_tokens"] = exact_input
-                    trace["token_count_endpoint"] = counted.source
-                adjustment = asyncio.create_task(
-                    self.accounting.adjust_async(trace["id"], identity, exact_input)
-                )
-                try:
-                    updated = await asyncio.shield(adjustment)
-                except asyncio.CancelledError:
-                    try:
-                        trace.update(await adjustment)
-                    except Exception:
-                        pass
-                    raise
-                trace.update(
-                    updated,
-                    token_count_ms=(time.monotonic() - count_started) * 1000,
-                    state="forwarding",
+                await reconcile_engine_token_count(
+                    self, trace, body, identity, resolved, upstream_path, generation
                 )
             scope["studio.limit_headers"] = _quota_headers(trace)
             trace["dispatched"] = True
@@ -1148,7 +843,7 @@ class StudioDataPlane:
 
     def _select_live_compat_target(
         self, scope: dict[str, Any]
-    ) -> tuple[Optional[str], Optional[dict], set[str], str]:
+    ) -> tuple[str | None, dict | None, set[str], str]:
         return select_live_compat_target(self, scope)
 
     async def _query_engine_json(
@@ -1159,7 +854,7 @@ class StudioDataPlane:
         *,
         require_dict: bool = False,
         timeout: float = 5.0,
-    ) -> tuple[Optional[Any], Optional[str]]:
+    ) -> tuple[Any | None, str | None]:
         return await query_engine_json(
             self, method, path, model_id, require_dict=require_dict, timeout=timeout
         )
@@ -1182,21 +877,21 @@ class StudioDataPlane:
     ) -> bool:
         return await handle_runtime_config(self, send, scope, raw_model_id, origin)
 
-    def _resolve_override_or_active(self, model_id: str) -> Optional[ResolvedModel]:
+    def _resolve_override_or_active(self, model_id: str) -> ResolvedModel | None:
         return resolve_override_or_active(self, model_id)
 
-    async def _compat_model(self, scope: dict[str, Any]) -> tuple[Optional[dict], list[dict]]:
+    async def _compat_model(self, scope: dict[str, Any]) -> tuple[dict | None, list[dict]]:
         return await compat_model(self, scope)
 
     async def _compat_engine_json(
-        self, method: str, path: str, row: Optional[dict]
-    ) -> Optional[dict]:
+        self, method: str, path: str, row: dict | None
+    ) -> dict | None:
         return await compat_engine_json(self, method, path, row)
 
-    def _permitted_catalog(self, identity: Optional[dict] = None) -> list[dict]:
+    def _permitted_catalog(self, identity: dict | None = None) -> list[dict]:
         return permitted_catalog(self, identity)
 
-    def _catalog_payload(self, identity: Optional[dict] = None) -> Optional[dict]:
+    def _catalog_payload(self, identity: dict | None = None) -> dict | None:
         return catalog_payload(self, identity)
 
     async def _proxy(

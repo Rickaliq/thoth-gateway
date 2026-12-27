@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 
 from thoth_gateway.dataplane.http_helpers import (
-    ResolvedModel,
     _UI_COOKIE,
+    ResolvedModel,
     _json_response,
     _late_error,
     _rewrite_html_base,

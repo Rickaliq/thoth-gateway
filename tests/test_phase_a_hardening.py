@@ -38,7 +38,6 @@ from thoth_gateway.runtime.manifest_loader import (
 )
 from thoth_gateway.server import create_gateway_app
 
-
 MOCK_PROPS_ENGINE = textwrap.dedent(
     """\
     import json
@@ -535,12 +534,15 @@ async def test_hardware_presence_guard_fails_closed_before_spawn() -> None:
         spawn_called = True
         raise AssertionError("subprocess.Popen must NOT be called when GPU is unavailable!")
 
-    amd_only_probe = lambda: {
-        "vendor": "amd",
-        "tooling": "drm",
-        "gpus": [{"index": 0, "vendor_index": 0, "vendor": "amd", "name": "RX 6800"}],
-    }
-    empty_probe = lambda: {"vendor": None, "tooling": "none", "gpus": []}
+    def amd_only_probe():
+        return {
+            "vendor": "amd",
+            "tooling": "drm",
+            "gpus": [{"index": 0, "vendor_index": 0, "vendor": "amd", "name": "RX 6800"}],
+        }
+
+    def empty_probe():
+        return {"vendor": None, "tooling": "none", "gpus": []}
 
     async def _noop(model_id: str):
         raise AssertionError("unused")

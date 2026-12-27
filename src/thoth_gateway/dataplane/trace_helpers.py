@@ -2,18 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
+import uuid
+from collections.abc import Callable
+from typing import Any
 
 from thoth_gateway.dataplane.accounting import AdmissionError
-from thoth_gateway.dataplane.http_helpers import _json_body
+from thoth_gateway.dataplane.http_helpers import (
+    _is_strict_props,
+    _json_body,
+    _json_response,
+    _quota_headers,
+)
 from thoth_gateway.dataplane.observation import (
     PROTOCOL_NATIVE_AUDIO,
     PROTOCOL_NATIVE_SGLANG,
+    PROTOCOL_UNKNOWN,
+    SCHEMA_VERSION,
+    finalize_observation,
     protocol_for_path,
 )
+from thoth_gateway.dataplane.tokenization import count_input, count_route_supported
 from thoth_gateway.dataplane.usage import UsageObserver
 from thoth_gateway.runtime.capabilities import SGLANG_FAMILY, VLLM_FAMILY, capabilities_for
+
+logger = logging.getLogger(__name__)
 
 
 def _sync_observer(trace: dict, observer: UsageObserver, decoder=None) -> None:
@@ -285,4 +301,352 @@ def budget_request_body(
         json.dumps(payload).encode(),
         len(raw_input) if limited_tokens and not engine_count else 0,
         output if limited_tokens else 0,
+    )
+
+
+_STATIC_CONTROL_PATHS = frozenset(
+    {
+        "/",
+        "/index.html",
+        "/health",
+        "/wol-health",
+        "/ui",
+        "/ui/",
+        "/running",
+        "/unload",
+        "/api/models",
+        "/api/models/unload",
+        "/api/profiles",
+        "/api/engines",
+        "/api/version",
+        "/api/events",
+        "/api/events/logs",
+    }
+)
+
+
+def is_control_path(
+    scope: dict[str, Any],
+    path: str,
+    *,
+    compat_discovery_paths: Any,
+    compat_model_prefix: str,
+) -> bool:
+    """Return True if *scope*/*path* is a control/discovery route not tracked as inference."""
+    method = scope.get("method")
+    control = path in _STATIC_CONTROL_PATHS
+    control |= path in ("/models", "/v1/models") and method == "GET"
+    control |= path in compat_discovery_paths and method in ("GET", "HEAD")
+    control |= path == "/api/show" and method == "POST"
+    control |= path.startswith(compat_model_prefix) and method in ("GET", "HEAD")
+    control |= path.startswith("/api/models/unload/") or (
+        path.startswith("/api/models/")
+        and (path.endswith("/logs") or path.endswith("/runtime-config"))
+    )
+    control |= path == "/slots" and method in ("GET", "HEAD") and _is_strict_props(scope)
+    control |= path == "/api/profiles/active" and method == "PUT"
+    return control
+
+
+def new_request_trace(scope: dict[str, Any], path: str) -> dict[str, Any]:
+    """Initialize a request observation trace dictionary."""
+    return {
+        "id": uuid.uuid4().hex,
+        "schema_version": SCHEMA_VERSION,
+        "started_at": time.time(),
+        "state": "received",
+        "method": scope.get("method"),
+        "path": path[:4096],
+        "input_bytes": 0,
+        "output_bytes": 0,
+        "input_tokens": None,
+        "output_tokens": None,
+        "usage_source": "unknown",
+        "usage_status": "missing",
+        "usage_complete": False,
+        "observation_reasons": [],
+        "queue_ms": 0.0,
+        "loading_ms": 0.0,
+        "ttft_ms": None,
+        "first_byte_ms": None,
+        "first_output_ms": None,
+        "last_output_ms": None,
+        "first_visible_text_ms": None,
+        "terminal_ms": None,
+        "output_interval_ms": None,
+        "generation_ms": None,
+        "proxy_decode_tokens_per_second": None,
+        "output_tokens_per_second": None,
+        "request_effective_tokens_per_second": None,
+        "decode_rate_quality": None,
+        "sequence_scope": "single",
+        "output_event_count": 0,
+        "status": 0,
+        "requested_stream": None,
+        "response_transport": "",
+    }
+
+
+def finalize_request_trace(trace: dict[str, Any], started: float) -> bool:
+    """Finalize timing and observation metadata on *trace*, returning ``dispatched``."""
+    trace["completed_at"] = time.time()
+    trace["latency_ms"] = (time.monotonic() - started) * 1000
+    if trace.get("first_byte_ms") is not None:
+        trace["response_streaming_ms"] = max(0, trace["latency_ms"] - trace["first_byte_ms"])
+    dispatched = bool(trace.get("dispatched"))
+    observation = finalize_observation(
+        engine=str(trace.get("engine") or ""),
+        engine_revision=str(trace.get("engine_revision") or ""),
+        engine_build=str(trace.get("engine_build") or ""),
+        protocol=str(trace.get("protocol") or PROTOCOL_UNKNOWN),
+        input_total=trace.get("observed_input_tokens"),
+        input_cached=trace.get("observed_input_cached"),
+        input_cache_write=trace.get("observed_input_cache_write"),
+        input_processed=trace.get("observed_input_processed"),
+        output_total=trace.get("observed_output_tokens"),
+        output_reasoning=trace.get("observed_output_reasoning"),
+        native_timing=trace.get("native_timing"),
+        usage_reported=bool(trace.get("usage_reported")),
+        usage_authoritative=bool(trace.get("usage_authoritative")),
+        output_authoritative=bool(trace.get("output_authoritative")),
+        preflight_input=trace.get("counted_input_tokens"),
+        reserved_input=trace.get("input_reserved"),
+        reserved_output=trace.get("output_reserved"),
+        observed_input=trace.get("observed_input_tokens"),
+        observed_output=trace.get("observed_output_tokens"),
+        dispatched=dispatched,
+        transport_complete=bool(trace.get("transport_complete")),
+        structural_complete=bool(trace.get("structural_complete")),
+        terminal_kind=str(trace.get("terminal_kind") or "none"),
+        terminal_error=bool(trace.get("terminal_error")),
+        error_after_usage=bool(trace.get("error_after_usage")),
+        reasons=[
+            *trace.get("observer_reasons", []),
+            *(["upstream_error"] if trace.get("error") and dispatched else []),
+        ],
+        first_output_ms=trace.get("first_output_ms"),
+        last_output_ms=trace.get("last_output_ms"),
+        first_visible_text_ms=trace.get("first_visible_text_ms"),
+        terminal_ms=trace.get("terminal_ms"),
+        ttft_ms=trace.get("ttft_ms"),
+        first_byte_ms=trace.get("first_byte_ms"),
+        latency_ms=trace["latency_ms"],
+        output_event_count=int(trace.get("output_event_count") or 0),
+        bundled_output_events=bool(trace.get("bundled_output_events")),
+        sequence_scope=str(trace.get("sequence_scope") or "single"),
+        requested_stream=trace.get("requested_stream"),
+        response_transport=str(trace.get("response_transport") or ""),
+    )
+    trace.update(observation)
+    trace.pop("phase_started_at", None)
+    if dispatched and trace.get("usage_status") in ("partial", "missing"):
+        unresolved = [
+            name
+            for name, value in (
+                ("input", trace.get("input_tokens")),
+                ("output", trace.get("output_tokens")),
+            )
+            if value is None
+        ]
+        if unresolved:
+            trace["retained_charge_reason"] = (
+                "Unknown " + " and ".join(unresolved) + " token count retained"
+            )
+    if not dispatched:
+        trace.update(
+            input_tokens=0,
+            output_tokens=0,
+            usage_source="not_dispatched",
+            usage_status="not_dispatched",
+        )
+    return dispatched
+
+
+_SAFE_UI_PATHS = frozenset({"/", "/index.html", "/props", "/health", "/v1/models", "/models"})
+_SAFE_UI_SUFFIXES = (
+    ".js",
+    ".css",
+    ".ico",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".woff",
+    ".woff2",
+    ".map",
+    ".html",
+)
+_TOKEN_LIMIT_FIELDS = (
+    "input_tokens_per_minute",
+    "output_tokens_per_minute",
+    "daily_token_budget",
+    "monthly_token_budget",
+)
+_BOUNDED_ADMISSION_FIELDS = (
+    "rate_limit_per_minute",
+    *_TOKEN_LIMIT_FIELDS,
+    "max_concurrent_requests",
+)
+
+
+async def admit_and_reserve_accounting(
+    plane: Any,
+    scope: dict[str, Any],
+    trace: dict[str, Any],
+    body: bytes,
+    identity: dict[str, Any],
+    resolved: Any,
+    upstream_path: str,
+    method: str,
+    path: str,
+    send: Callable,
+    origin: str,
+) -> tuple[bool, bytes, bool]:
+    """Run accounting preflight and durable reservation for a non-internal key.
+
+    Returns ``(rejected, body, needs_count)``.
+    """
+    needs_count = False
+    admission_started = time.monotonic()
+    try:
+        ui_asset = method in ("GET", "HEAD") and path.startswith("/ui/")
+        if ui_asset:
+            safe_ui = upstream_path in _SAFE_UI_PATHS or upstream_path.endswith(_SAFE_UI_SUFFIXES)
+            limited = any(
+                identity.get(name) for name in (*_TOKEN_LIMIT_FIELDS, "max_output_tokens")
+            )
+            if limited and not safe_ui:
+                raise AdmissionError(
+                    "This UI GET endpoint cannot be token-accounted",
+                    "unsupported_accounting",
+                    400,
+                )
+            estimate = output_reservation = 0
+        else:
+            token_limited = any(identity.get(name) for name in _TOKEN_LIMIT_FIELDS)
+            needs_count = token_limited and count_route_supported(
+                resolved.engine_id, upstream_path
+            )
+            if (
+                token_limited
+                and identity.get("token_accounting") == "exact"
+                and not needs_count
+            ):
+                raise AdmissionError(
+                    "This engine has no exact token-count adapter",
+                    "exact_token_count_unavailable",
+                    503,
+                )
+            trace["input_reserved_source"] = (
+                "pending_engine_count" if needs_count else "byte_estimate"
+            )
+            body, estimate, output_reservation = plane._budget_body(
+                body,
+                identity,
+                upstream_path,
+                engine_count=needs_count,
+                engine=resolved.engine_id,
+            )
+        bounded_admission = any(identity.get(name) for name in _BOUNDED_ADMISSION_FIELDS)
+        if not bounded_admission:
+            # No allowance can be overspent. Record usage with the batched
+            # history transaction instead of syncing a zero reservation.
+            reservation = {"input_reserved": 0, "output_reserved": 0}
+            trace.update(
+                reservation,
+                accounting_mode="batched_usage",
+                admission_ms=(time.monotonic() - admission_started) * 1000,
+            )
+        else:
+            admission = asyncio.create_task(
+                plane.accounting.reserve_async(trace["id"], identity, estimate, output_reservation)
+            )
+            try:
+                reservation = await asyncio.shield(admission)
+            except asyncio.CancelledError:
+                # A worker-thread transaction cannot be cancelled. Wait for
+                # its result so the outer finally can release its charge.
+                try:
+                    reservation = await admission
+                except Exception:
+                    raise asyncio.CancelledError() from None
+                trace.update(reservation, reserved=True)
+                raise
+            trace.update(
+                reservation,
+                reserved=True,
+                admission_ms=(time.monotonic() - admission_started) * 1000,
+            )
+        scope["studio.limit_headers"] = _quota_headers(trace)
+    except AdmissionError as exc:
+        trace["error"] = exc.code
+        await _json_response(
+            send,
+            exc.status,
+            {"error": str(exc), "code": exc.code},
+            origin=origin,
+            extra_headers=[(b"retry-after", str(exc.retry_after).encode())]
+            if exc.status == 429
+            else [],
+        )
+        return True, body, needs_count
+    return False, body, needs_count
+
+
+async def reconcile_engine_token_count(
+    plane: Any,
+    trace: dict[str, Any],
+    body: bytes,
+    identity: dict[str, Any],
+    resolved: Any,
+    upstream_path: str,
+    generation: Any,
+) -> None:
+    """Adjust the accounting reservation using the engine's exact token count."""
+    trace["state"] = "counting"
+    count_started = time.monotonic()
+    counted = await count_input(
+        plane.client,
+        generation.upstream,
+        resolved.engine_id,
+        upstream_path,
+        json.loads(body),
+        revision=str(
+            getattr(generation, "engine_install_id", "")
+            or getattr(generation, "revision", "")
+            or ""
+        ),
+    )
+    if counted is None:
+        if identity.get("token_accounting") == "exact":
+            raise AdmissionError(
+                "Installed engine does not support exact counts for this request",
+                "exact_token_count_unavailable",
+                503,
+            )
+        # Text fallback is visible. Complex/stateful requests still
+        # fail closed unless the engine counted the actual context.
+        _, exact_input, _ = plane._budget_body(
+            body, identity, upstream_path, engine=resolved.engine_id
+        )
+        trace["input_reserved_source"] = "byte_estimate"
+    else:
+        exact_input = counted.tokens
+        trace["input_reserved_source"] = "engine"
+        trace["counted_input_tokens"] = exact_input
+        trace["token_count_endpoint"] = counted.source
+    adjustment = asyncio.create_task(
+        plane.accounting.adjust_async(trace["id"], identity, exact_input)
+    )
+    try:
+        updated = await asyncio.shield(adjustment)
+    except asyncio.CancelledError:
+        try:
+            trace.update(await adjustment)
+        except Exception as exc:
+            logger.debug("Ignoring adjustment error during cancellation cleanup: %s", exc)
+        raise
+    trace.update(
+        updated,
+        token_count_ms=(time.monotonic() - count_started) * 1000,
+        state="forwarding",
     )

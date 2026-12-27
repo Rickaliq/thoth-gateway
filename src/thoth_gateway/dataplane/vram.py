@@ -596,7 +596,7 @@ class VramAdmission:
                 parsed = int(raw_est)
                 if parsed > 0:
                     est_mib = parsed
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 est_mib = None
         return file_size, est_mib
 

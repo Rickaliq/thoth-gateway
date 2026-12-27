@@ -29,6 +29,7 @@ def test_workstation_envelope_margins() -> None:
 
 def test_admin_workstation_envelope_endpoint(tmp_path) -> None:
     from fastapi.testclient import TestClient
+
     from thoth_gateway.dataplane.vram import VramAdmission
     from thoth_gateway.server import create_gateway_app
 
@@ -55,6 +56,7 @@ def test_admin_workstation_envelope_endpoint(tmp_path) -> None:
 
 def test_cli_retires_legacy_proxy_port_and_defaults_resolver_none(monkeypatch) -> None:
     import asyncio
+
     from thoth_gateway import cli
 
     with pytest.raises(SystemExit, match="retired"):

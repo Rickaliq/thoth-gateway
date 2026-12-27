@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 RUNTIME_DEFAULTS = {
     "idle_ttl_seconds": 900,
     "max_body_bytes": None,
@@ -40,7 +38,7 @@ LIVE_APPLIED_SETTINGS = frozenset(
 )
 
 
-def positive_int(settings: dict, key: str) -> Optional[int]:
+def positive_int(settings: dict, key: str) -> int | None:
     try:
         value = int(settings.get(key))
     except (TypeError, ValueError):
@@ -48,7 +46,7 @@ def positive_int(settings: dict, key: str) -> Optional[int]:
     return value if value > 0 else None
 
 
-def positive_float(settings: dict, key: str, default: Optional[float]) -> Optional[float]:
+def positive_float(settings: dict, key: str, default: float | None) -> float | None:
     try:
         value = float(settings.get(key, default))
     except (TypeError, ValueError):

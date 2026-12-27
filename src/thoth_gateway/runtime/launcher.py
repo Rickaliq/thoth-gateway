@@ -143,7 +143,7 @@ def _pending_launch_id(root: str, revision: str) -> str | None:
     if not os.path.isfile(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, json.JSONDecodeError):
         return None
@@ -175,7 +175,7 @@ def _write_receipt(root: str, payload: dict) -> None:
 
 def _read_json(path: str) -> dict:
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         _fail(3, f"unreadable manifest file: {exc}")
@@ -200,7 +200,7 @@ def _inside(root: str, path: str) -> None:
 
 def _start_ticks(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as handle:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
             stat = handle.read()
     except OSError:
         return ""
@@ -252,4 +252,4 @@ if __name__ == "__main__":
         raise
     except Exception as exc:
         print(str(exc), file=sys.stderr)
-        raise SystemExit(3)
+        raise SystemExit(3) from exc

@@ -6,7 +6,8 @@ import json
 import os
 import threading
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -16,10 +17,10 @@ from thoth_gateway.runtime.launch_spec import LaunchSpec
 from thoth_gateway.runtime.manifest_loader import ModelEntry, build_launch_factory
 
 HttpGetFn = Callable[[str], tuple[int, dict[str, Any]]]
-LAST_RESOLVED_PROVENANCE: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
+LAST_RESOLVED_PROVENANCE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "thoth_last_resolved_provenance", default=None
 )
-LAST_RESOLUTION_ERROR: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+LAST_RESOLUTION_ERROR: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "thoth_last_resolution_error", default=None
 )
 
@@ -231,7 +232,7 @@ class DynamicControlPlaneProvider:
             prov = self._provenance_by_model.get(model_or_role)
             return dict(prov) if prov else None
 
-    def resolve_model(self, requested: str) -> Optional[ResolvedModel]:
+    def resolve_model(self, requested: str) -> ResolvedModel | None:
         parsed = parse_role_selector(requested)
         if parsed is not None:
             role_id, hw_id = parsed
@@ -300,7 +301,7 @@ class DynamicControlPlaneProvider:
         return None
 
     def build_launch_factory(self) -> Callable[[str], Any]:
-        async def _launch(model_id: str) -> tuple[LaunchSpec, str, Optional[str]]:
+        async def _launch(model_id: str) -> tuple[LaunchSpec, str, str | None]:
             rec = self.resolve_model_payload(model_id)
             if rec is not None and isinstance(rec.get("launch_spec"), dict):
                 spec = LaunchSpec.from_document(rec["launch_spec"])

@@ -595,6 +595,7 @@ def test_registry_vram_property_and_error_propagation_routes() -> None:
 
 def test_admit_launch_evicts_lru_idle_same_gpu_and_respects_guards() -> None:
     import time
+
     from thoth_gateway.dataplane.vram import VramAdmissionError
 
     async def _noop_factory(model_id: str):
@@ -691,6 +692,7 @@ def test_admit_launch_evicts_lru_idle_same_gpu_and_respects_guards() -> None:
 
 def test_admit_launch_eviction_fails_closed_when_nothing_evictable() -> None:
     import time
+
     from thoth_gateway.dataplane.vram import VramAdmissionError
 
     async def _noop_factory(model_id: str):

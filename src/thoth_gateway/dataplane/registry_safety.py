@@ -8,8 +8,9 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any
 
 from thoth_gateway.runtime.launch_spec import (
     EnvSpec,
@@ -51,7 +52,7 @@ class RocmSafetyError(RegistryError):
     code = "ROCM_SAFETY_VIOLATION"
     http_status = 422
 
-    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+    def __init__(self, message: str, *, detail: Mapping[str, Any] | None = None) -> None:
         self.detail: dict[str, Any] = dict(detail or {})
         super().__init__(message)
 
@@ -70,7 +71,7 @@ class GpuCooldownError(RegistryError):
     code = "GPU_RESET_COOLDOWN"
     http_status = 503
 
-    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+    def __init__(self, message: str, *, detail: Mapping[str, Any] | None = None) -> None:
         self.detail: dict[str, Any] = dict(detail or {})
         super().__init__(message)
 
@@ -92,7 +93,7 @@ class HardwareUnavailableError(RegistryError):
     code = "HARDWARE_UNAVAILABLE"
     http_status = 503
 
-    def __init__(self, message: str, *, detail: Optional[Mapping[str, Any]] = None) -> None:
+    def __init__(self, message: str, *, detail: Mapping[str, Any] | None = None) -> None:
         self.detail: dict[str, Any] = dict(detail or {})
         super().__init__(message)
 
@@ -152,12 +153,12 @@ _GPU_VRAM_LIMIT_BYTES: dict[str, int] = {
 
 
 def _classify_gpu_fault(
-    exit_code: Optional[int],
+    exit_code: int | None,
     log_lines: Iterable[str],
-    failure_reason: Optional[str] = None,
+    failure_reason: str | None = None,
     *,
     sigabrt_cooldown_seconds: float = DEFAULT_SIGABRT_COOLDOWN_SECONDS,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Classify an engine exit/log tail as a GPU reset or abnormal crash."""
     blob_parts = [str(line) for line in log_lines]
     if failure_reason:
@@ -212,7 +213,7 @@ def _argv_bool_enabled(argv: list[Any], flag: str) -> bool:
     return found
 
 
-def _default_vram_used_mib_reader(path: str) -> Optional[int]:
+def _default_vram_used_mib_reader(path: str) -> int | None:
     try:
         raw = Path(path).read_text(encoding="utf-8").strip()
         return max(0, int(raw) // (1024 * 1024))
@@ -243,14 +244,14 @@ def _discover_amd_vram_used_paths(drm_root: Path = Path("/sys/class/drm")) -> li
     return paths
 
 
-def _cooldown_key_for_spec(spec: LaunchSpec) -> Optional[str]:
+def _cooldown_key_for_spec(spec: LaunchSpec) -> str | None:
     target = launch_device_target(spec)
     if target.vendor in ("amd", "nvidia"):
         return target.vendor
     return None
 
 
-def _normalize_target_gpu(raw: Optional[str]) -> Optional[str]:
+def _normalize_target_gpu(raw: str | None) -> str | None:
     if raw is None:
         return None
     val = str(raw).strip().lower().replace(" ", "").replace("-", "").replace("_", "")
@@ -279,7 +280,7 @@ def _normalize_target_gpu(raw: Optional[str]) -> Optional[str]:
     return None
 
 
-def _normalize_cooldown_key(raw: Optional[str]) -> Optional[str]:
+def _normalize_cooldown_key(raw: str | None) -> str | None:
     if raw is None:
         return None
     norm = _normalize_target_gpu(raw)
@@ -289,7 +290,7 @@ def _normalize_cooldown_key(raw: Optional[str]) -> Optional[str]:
     return val if val else None
 
 
-def _infer_gpu_target_from_spec(spec: LaunchSpec) -> Optional[str]:
+def _infer_gpu_target_from_spec(spec: LaunchSpec) -> str | None:
     env_set = spec.env.set if spec.env and isinstance(spec.env.set, dict) else {}
     vk_icd = str(env_set.get("VK_ICD_FILENAMES") or "").lower()
     if "radeon_icd" in vk_icd:
@@ -299,7 +300,7 @@ def _infer_gpu_target_from_spec(spec: LaunchSpec) -> Optional[str]:
     return None
 
 
-def _model_weight_bytes_from_argv(argv: list[Any]) -> Optional[int]:
+def _model_weight_bytes_from_argv(argv: list[Any]) -> int | None:
     for idx, item in enumerate(argv):
         if str(item) in ("-m", "--model") and idx + 1 < len(argv):
             candidate = str(argv[idx + 1])
@@ -342,7 +343,7 @@ def _apply_gpu_target_to_spec(spec: LaunchSpec, target_gpu: str) -> None:
     spec.argv = argv
 
 
-def is_protected_desktop_amd(spec: LaunchSpec, admission: Optional[Any]) -> bool:
+def is_protected_desktop_amd(spec: LaunchSpec, admission: Any | None) -> bool:
     target = launch_device_target(spec)
     if target.vendor != "amd":
         return False
@@ -360,7 +361,7 @@ def is_protected_desktop_amd(spec: LaunchSpec, admission: Optional[Any]) -> bool
 def check_rocm_safety(
     spec: LaunchSpec,
     *,
-    admission: Optional[Any],
+    admission: Any | None,
     activities: Any,
     log: logging.Logger,
 ) -> None:
@@ -373,7 +374,7 @@ def check_rocm_safety(
     argv = list(spec.argv or ())
     fit_enabled = _argv_bool_enabled(argv, "--fit")
     fit_target_raw = _extract_argv_flag(argv, "--fit-target")
-    fit_target: Optional[int] = None
+    fit_target: int | None = None
     if fit_target_raw is not None:
         try:
             fit_target = int(fit_target_raw)
@@ -461,8 +462,8 @@ def check_rocm_safety(
 
 async def probe_live_gpus(
     *,
-    hardware_probe: Optional[Callable[[], Any]],
-    admission: Optional[Any],
+    hardware_probe: Callable[[], Any] | None,
+    admission: Any | None,
 ) -> Mapping[str, Any]:
     if hardware_probe is not None:
         res = hardware_probe()
@@ -478,7 +479,7 @@ async def check_hardware_presence(
     spec: LaunchSpec,
     *,
     probe_fn: Callable[[], Any],
-    device_lister: Optional[Callable[[LaunchSpec], Any]],
+    device_lister: Callable[[LaunchSpec], Any] | None,
     activities: Any,
 ) -> None:
     """Fail closed before spawning when a requested GPU or device index is absent."""
@@ -671,7 +672,7 @@ def cooldown_status(cooldowns: dict[str, dict[str, Any]]) -> list[dict[str, Any]
 def clear_gpu_cooldown(
     cooldowns: dict[str, dict[str, Any]],
     activities: Any,
-    device: Optional[str] = None,
+    device: str | None = None,
 ) -> list[str]:
     """Clear one GPU cooldown (or all active cooldowns when *device* is None)."""
     if device is None or str(device).strip().lower() in ("", "all"):
@@ -732,9 +733,9 @@ def inspect_generation_fault(
     activities: Any,
     *,
     sigabrt_cooldown_seconds: float,
-    hint: Optional[str] = None,
+    hint: str | None = None,
     log: logging.Logger,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Classify a generation's exit code/logs and open a GPU cooldown if faulted."""
     key = generation.gpu_cooldown_key
     if not key:
@@ -796,8 +797,8 @@ def inspect_generation_fault(
 
 def read_total_vram_used_mib(
     paths: list[str],
-    reader: Callable[[str], Optional[int]],
-) -> Optional[int]:
+    reader: Callable[[str], int | None],
+) -> int | None:
     if not paths:
         return None
     total = 0
@@ -813,7 +814,7 @@ def read_total_vram_used_mib(
 async def wait_vram_settled(
     generation: Any,
     *,
-    reader: Callable[[str], Optional[int]],
+    reader: Callable[[str], int | None],
     settle_timeout: float,
     terminate_cooldown: float,
     log: logging.Logger,
@@ -824,7 +825,7 @@ async def wait_vram_settled(
     baseline = generation.vram_baseline_mib
     if paths and settle_timeout > 0:
         deadline = time.monotonic() + settle_timeout
-        prev_val: Optional[int] = None
+        prev_val: int | None = None
         saw_drop = False
         settled = False
         while time.monotonic() < deadline:

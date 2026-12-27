@@ -100,9 +100,6 @@ async def _serve_async(
         from thoth_gateway.dataplane.dataplane import StudioDataPlane
         from thoth_gateway.dataplane.registry import ProcessRegistry
         from thoth_gateway.runtime.manifest_loader import (
-            build_catalog_provider,
-            build_launch_factory,
-            build_model_resolver,
             load_gateway_config,
         )
 

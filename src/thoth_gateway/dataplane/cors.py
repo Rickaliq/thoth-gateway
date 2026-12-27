@@ -1,6 +1,6 @@
 """CORS headers for the native Studio proxy."""
 
-from typing import Callable
+from collections.abc import Callable
 
 
 def cors_headers(origin: str) -> list:

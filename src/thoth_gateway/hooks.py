@@ -5,9 +5,10 @@ import asyncio
 import copy
 import json
 import shlex
+from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import yaml
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 if TYPE_CHECKING:
     from thoth_gateway.layers import LayerSettings
 
-LAST_HARNESS_EVENTS: ContextVar[Optional[dict[str, Any]]] = ContextVar(
+LAST_HARNESS_EVENTS: ContextVar[dict[str, Any] | None] = ContextVar(
     "thoth_last_harness_events",
     default=None,
 )
@@ -37,8 +38,8 @@ class HookConfig(BaseModel):
     """Configuration for a single HTTP or subprocess hook."""
 
     type: Literal["http", "subprocess"] = "http"
-    url: Optional[str] = None
-    command: Optional[Union[str, list[str]]] = None
+    url: str | None = None
+    command: str | list[str] | None = None
     timeout_ms: int = 5000
     fail_closed: bool = False
     headers: dict[str, str] = Field(default_factory=dict)
@@ -70,7 +71,7 @@ class TurnHooksConfig(BaseModel):
         return cls.model_validate(data or {})
 
     @classmethod
-    def from_yaml(cls, path: Union[str, Path]) -> TurnHooksConfig:
+    def from_yaml(cls, path: str | Path) -> TurnHooksConfig:
         """Load TurnHooksConfig from a YAML file (reads `hooks:` section if present)."""
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
         if isinstance(raw, dict) and "hooks" in raw and isinstance(raw["hooks"], dict):
@@ -117,9 +118,9 @@ def _block_response(reason: str) -> dict[str, Any]:
 
 def _extract_model_meta(
     *,
-    payload: Optional[dict[str, Any]] = None,
-    response: Optional[dict[str, Any]] = None,
-    model_meta: Optional[dict[str, Any]] = None,
+    payload: dict[str, Any] | None = None,
+    response: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Normalize model/hardware/session metadata forwarded to turn hooks."""
     meta: dict[str, str] = {}
@@ -160,7 +161,7 @@ class TurnHookPipeline:
     def __init__(
         self,
         config: TurnHooksConfig,
-        http_client: Optional[httpx.AsyncClient] = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.config = config
         self._http_client = http_client
@@ -202,10 +203,10 @@ class TurnHookPipeline:
         stdin_bytes = json.dumps(payload).encode("utf-8")
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout_s)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             proc.kill()
             await proc.wait()
-            raise TimeoutError(f"Subprocess hook timed out after {hook.timeout_ms}ms")
+            raise TimeoutError(f"Subprocess hook timed out after {hook.timeout_ms}ms") from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Subprocess hook exited with {proc.returncode}: {stderr.decode('utf-8', errors='replace')}"
@@ -253,9 +254,9 @@ class TurnHookPipeline:
     async def on_request(
         self,
         payload: dict[str, Any],
-        effective_settings: Optional[LayerSettings] = None,
-        model_meta: Optional[dict[str, Any]] = None,
-    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+        effective_settings: LayerSettings | None = None,
+        model_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Run static prefix injection and pre-turn hooks.
 
         Returns (modified_payload, early_block_response_or_None).
@@ -308,7 +309,7 @@ class TurnHookPipeline:
 
     async def _evaluate_tool_calls(
         self, tool_calls: list[dict[str, Any]], context: dict[str, Any]
-    ) -> tuple[str, list[dict[str, Any]], Optional[str]]:
+    ) -> tuple[str, list[dict[str, Any]], str | None]:
         """Run on_tool_calls hooks. Returns (decision, tool_calls, reason)."""
         current = copy.deepcopy(tool_calls)
         for hook in self.config.on_tool_calls:
@@ -350,8 +351,8 @@ class TurnHookPipeline:
     async def on_response(
         self,
         response_data: dict[str, Any],
-        effective_settings: Optional[LayerSettings] = None,
-        model_meta: Optional[dict[str, Any]] = None,
+        effective_settings: LayerSettings | None = None,
+        model_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Inspect non-streaming LLM response, apply on_tool_calls hooks, and fire post_turn_hooks."""
         if effective_settings is not None:
@@ -394,8 +395,8 @@ class TurnHookPipeline:
     async def stream_with_hooks(
         self,
         sse_lines: AsyncIterator[bytes],
-        effective_settings: Optional[LayerSettings] = None,
-        model_meta: Optional[dict[str, Any]] = None,
+        effective_settings: LayerSettings | None = None,
+        model_meta: dict[str, Any] | None = None,
     ) -> AsyncIterator[bytes]:
         """Stream delta.content immediately; buffer delta.tool_calls until finish_reason."""
         if effective_settings is not None:
@@ -469,7 +470,7 @@ class TurnHookPipeline:
                 if delta.get("content") is not None:
                     stripped = copy.deepcopy(chunk)
                     stripped["choices"][0]["delta"].pop("tool_calls", None)
-                    yield f"data: {json.dumps(stripped)}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps(stripped)}\n\n".encode()
                 continue
 
             if finish_reason is not None and buffered_tool_calls:
@@ -492,12 +493,12 @@ class TurnHookPipeline:
                             }
                         ],
                     }
-                    yield f"data: {json.dumps(deny_chunk)}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps(deny_chunk)}\n\n".encode()
                     stop_chunk = {
                         **last_meta,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    yield f"data: {json.dumps(stop_chunk)}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps(stop_chunk)}\n\n".encode()
                 else:
                     tc_delta = [
                         {"index": i, **tc} for i, tc in enumerate(updated_calls)
@@ -512,7 +513,7 @@ class TurnHookPipeline:
                             }
                         ],
                     }
-                    yield f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8")
+                    yield f"data: {json.dumps(tc_chunk)}\n\n".encode()
                     yield raw_line
                 continue
 

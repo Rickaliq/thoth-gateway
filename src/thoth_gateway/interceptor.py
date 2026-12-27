@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from typing import Any, AsyncIterator, Callable, Optional
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -90,8 +91,8 @@ def _extract_request_model_meta(
 
 def register_hook_interceptor(
     app: FastAPI,
-    hook_pipeline: Optional[TurnHookPipeline],
-    layer_controller: Optional[LayerController] = None,
+    hook_pipeline: TurnHookPipeline | None,
+    layer_controller: LayerController | None = None,
 ) -> None:
     """Register the /v1/chat/completions hook & layer interceptor."""
     if layer_controller is None and (hook_pipeline is None or not hook_pipeline.enabled):
@@ -107,7 +108,7 @@ def register_hook_interceptor(
                 return
 
             path = str(scope.get("path") or "")
-            effective_settings: Optional[LayerSettings] = None
+            effective_settings: LayerSettings | None = None
             prov_headers: dict[str, str] = {}
             token = None
             ev_token = None
@@ -282,15 +283,15 @@ def register_hook_interceptor(
             replay_receive: Callable[[], Any],
             send: Any,
             *,
-            effective_settings: Optional[LayerSettings],
+            effective_settings: LayerSettings | None,
             prov_headers: dict[str, str],
-            model_meta: Optional[dict[str, str]] = None,
+            model_meta: dict[str, str] | None = None,
         ) -> None:
             assert hook_pipeline is not None
             resp_status = 200
             resp_headers: list[tuple[bytes, bytes]] = []
             started_event = asyncio.Event()
-            chunk_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+            chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
 
             async def _queue_send(message: dict[str, Any]) -> None:
                 nonlocal resp_status, resp_headers

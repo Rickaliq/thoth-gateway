@@ -40,7 +40,7 @@ models:
 @pytest.mark.asyncio
 async def test_always_resident_skips_idle_reap() -> None:
     async def _launch(model_id: str):
-        proc = subprocess.Popen(
+        subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

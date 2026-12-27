@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any
 
 from thoth_gateway.runtime.launch_spec import (
     LaunchDeviceTarget,
@@ -20,7 +21,7 @@ from thoth_gateway.runtime.launch_spec import (
 class _Reservation:
     token: str
     model: str
-    devices: Tuple[int, ...]
+    devices: tuple[int, ...]
     mib: int
     basis: str
     at: float
@@ -28,21 +29,21 @@ class _Reservation:
 
 @dataclass(frozen=True)
 class _Selection:
-    devices: List[Dict[str, Any]]
-    error: Optional[str] = None
+    devices: list[dict[str, Any]]
+    error: str | None = None
     message: str = ""
 
 
-def _iso(timestamp: Optional[float] = None) -> str:
+def _iso(timestamp: float | None = None) -> str:
     moment = datetime.fromtimestamp(
         timestamp if timestamp is not None else time.time(), timezone.utc
     )
     return moment.isoformat()
 
 
-def uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
+def uuid_index_map(gpus: list[dict[str, Any]]) -> dict[str, int]:
     """Map device UUIDs and PCI slots (exact and lowercased) to normalized GPU index."""
-    mapping: Dict[str, int] = {}
+    mapping: dict[str, int] = {}
     for item in gpus:
         if not isinstance(item, Mapping):
             continue
@@ -62,9 +63,12 @@ def uuid_index_map(gpus: List[Dict[str, Any]]) -> Dict[str, int]:
     return mapping
 
 
-def select_devices(spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
+def select_devices(spec: Any, gpus: list[dict[str, Any]]) -> _Selection:
     """Map the LaunchSpec's vendor/backend/argv device target onto probe devices."""
-    target: LaunchDeviceTarget = launch_device_target(spec)
+    try:
+        target: LaunchDeviceTarget = launch_device_target(spec)
+    except (AttributeError, TypeError, ValueError) as exc:
+        return _Selection([], "unmappable", f"Invalid launch spec for device selection: {exc}")
     if target.mode == "cpu":
         return _Selection([], "cpu", "CPU mode: the launch does not select a GPU.")
 
@@ -95,16 +99,16 @@ def select_devices(spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
         )
 
     selection = target.tokens or launch_device_selection(spec) or ()
-    by_vendor_index: Dict[int, Dict[str, Any]] = {}
-    by_index: Dict[int, Dict[str, Any]] = {}
+    by_vendor_index: dict[int, dict[str, Any]] = {}
+    by_index: dict[int, dict[str, Any]] = {}
     for item in pool:
         if item.get("vendor_index") is not None:
             by_vendor_index[int(item["vendor_index"])] = item
         if item.get("index") is not None:
             by_index[int(item["index"])] = item
     uuid_index = uuid_index_map(pool)
-    selected: List[Dict[str, Any]] = []
-    unmapped: List[str] = []
+    selected: list[dict[str, Any]] = []
+    unmapped: list[str] = []
     for token in selection:
         if token.lstrip("-").isdigit():
             idx = int(token)
@@ -130,7 +134,7 @@ def select_devices(spec: Any, gpus: List[Dict[str, Any]]) -> _Selection:
     return _Selection(selected, None, "")
 
 
-def reserved_by_device(reservations: Iterable[_Reservation]) -> Dict[int, int]:
+def reserved_by_device(reservations: Iterable[_Reservation]) -> dict[int, int]:
     """Split each in-flight reservation evenly across its device set.
 
     The estimate is per model, not per device, and a multi-GPU start may
@@ -138,7 +142,7 @@ def reserved_by_device(reservations: Iterable[_Reservation]) -> Dict[int, int]:
     exact (sum of available = free - margins - reservations) instead of
     double-counting the whole estimate on every device.
     """
-    totals: Dict[int, float] = defaultdict(float)
+    totals: dict[int, float] = defaultdict(float)
     for item in reservations:
         if not item.devices:
             continue
@@ -161,13 +165,13 @@ def has_reservation_overlap(
 
 
 def device_rows(
-    devices: List[Dict[str, Any]],
+    devices: list[dict[str, Any]],
     *,
     reserved: Mapping[int, float],
-    margin_for_vendor: Callable[[Optional[str]], int],
-) -> Tuple[List[Dict[str, Any]], int, int]:
+    margin_for_vendor: Callable[[str | None], int],
+) -> tuple[list[dict[str, Any]], int, int]:
     """Build per-device admission rows and aggregate available/margin MiB."""
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     available = 0
     total_margin = 0
     for device in devices:
@@ -196,7 +200,7 @@ def device_rows(
     return rows, int(available), int(total_margin)
 
 
-def activity_payload(decision: Mapping[str, Any]) -> Dict[str, Any]:
+def activity_payload(decision: Mapping[str, Any]) -> dict[str, Any]:
     """Build the activity ring payload for an admission decision."""
     return {
         "model": decision.get("model"),
@@ -220,7 +224,7 @@ def activity_payload(decision: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def probe_document(result: Mapping[str, Any]) -> Dict[str, Any]:
+def probe_document(result: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a raw probe dict into the snapshot ``probe`` status document."""
     gpus = [dict(item) for item in result.get("gpus") or [] if isinstance(item, Mapping)]
     tooling = str(result.get("tooling") or "unknown")
@@ -243,12 +247,12 @@ def probe_document(result: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _extract_fit_target_mib(argv: Any) -> Optional[int]:
+def _extract_fit_target_mib(argv: Any) -> int | None:
     """Return ``--fit-target`` MiB from *argv* only when ``--fit on`` is also active."""
     if not isinstance(argv, (list, tuple)):
         return None
     fit_on = False
-    target: Optional[int] = None
+    target: int | None = None
     tokens = [str(x) for x in argv]
     i = 0
     while i < len(tokens):
@@ -263,15 +267,17 @@ def _extract_fit_target_mib(argv: Any) -> Optional[int]:
             continue
         if tok == "--fit-target" and i + 1 < len(tokens):
             try:
-                target = max(0, int(float(tokens[i + 1].strip())))
-            except ValueError:
+                parsed = float(tokens[i + 1].strip())
+                target = max(0, int(parsed)) if math.isfinite(parsed) else None
+            except (ValueError, OverflowError):
                 target = None
             i += 2
             continue
         if tok.startswith("--fit-target="):
             try:
-                target = max(0, int(float(tok.split("=", 1)[1].strip())))
-            except ValueError:
+                parsed = float(tok.split("=", 1)[1].strip())
+                target = max(0, int(parsed)) if math.isfinite(parsed) else None
+            except (ValueError, OverflowError):
                 target = None
             i += 1
             continue

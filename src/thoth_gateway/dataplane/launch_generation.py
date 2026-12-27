@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Callable, Dict, Optional
+from collections.abc import Callable
+from typing import Any
 
 from thoth_gateway.runtime.launch_spec import LaunchSpec, compile_model_runtime, manifest_document
 
@@ -20,7 +21,7 @@ from thoth_gateway.runtime.launch_spec import LaunchSpec, compile_model_runtime,
 async def launch_for_process(
     manifests: Any,
     model_id: str,
-    load_model: Callable[[str], Optional[Dict[str, Any]]],
+    load_model: Callable[[str], dict[str, Any] | None],
 ):
     """Return ``(LaunchSpec, revision, artifact_dir)`` for a process creation.
 

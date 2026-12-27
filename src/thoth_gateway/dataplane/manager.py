@@ -5,39 +5,37 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from typing import Any, Optional
+from logging import getLogger as get_logger
+from typing import Any
 
 import uvicorn
-
 from backend import data_store
-
-
-def get_store():
-    return data_store.get_store()
-
-
-from logging import getLogger as get_logger
 from backend.inference_auth import (
     authorize_admin_headers,
     authorize_headers,
     authorize_model_headers,
-    verify_token,
     request_identity,
+    verify_token,
 )
-from thoth_gateway.runtime.launch_spec import compile_model_runtime
-from thoth_gateway.runtime.manifests import LaunchManifestStore
+
+from thoth_gateway.dataplane.dataplane import DEFAULT_MAX_BODY_BYTES, ResolvedModel, StudioDataPlane
+from thoth_gateway.dataplane.registry import ProcessRegistry
+from thoth_gateway.dataplane.routing import RoutingSnapshot
 from thoth_gateway.dataplane.runtime_defaults import (
     RUNTIME_DEFAULTS,
     positive_float,
     positive_int,
 )
-from thoth_gateway.dataplane.dataplane import DEFAULT_MAX_BODY_BYTES, ResolvedModel, StudioDataPlane
-from thoth_gateway.dataplane.registry import ProcessRegistry
-from thoth_gateway.dataplane.routing import RoutingSnapshot
 from thoth_gateway.dataplane.vram import VramAdmission
+from thoth_gateway.runtime.launch_spec import compile_model_runtime
+from thoth_gateway.runtime.manifests import LaunchManifestStore
+
+
+def get_store():
+    return data_store.get_store()
 
 logger = get_logger(__name__)
-_instance: Optional["StudioProxyManager"] = None
+_instance: StudioProxyManager | None = None
 # The coercion helpers moved to ``runtime_defaults`` with their siblings.
 _positive_int = positive_int
 _positive_float = positive_float
@@ -47,7 +45,7 @@ def configured_proxy_backend() -> str:
     return "studio"
 
 
-def get_studio_proxy_manager() -> "StudioProxyManager":
+def get_studio_proxy_manager() -> StudioProxyManager:
     global _instance
     if _instance is None:
         from backend.proxy.client import get_proxy_port
@@ -63,8 +61,8 @@ class StudioProxyManager:
         self.proxy_port = int(port)
         self.manifests = LaunchManifestStore()
         self._apply_lock = asyncio.Lock()
-        self._server: Optional[uvicorn.Server] = None
-        self._task: Optional[asyncio.Task[None]] = None
+        self._server: uvicorn.Server | None = None
+        self._task: asyncio.Task[None] | None = None
         self._route_cursor: dict[tuple[str, str], int] = {}
         self._route_lock = threading.Lock()
         self._catalog_lock = threading.RLock()
@@ -293,7 +291,7 @@ class StudioProxyManager:
 
         return await launch_for_process(self.manifests, model_id, self._model)
 
-    def _resolve(self, requested: str) -> Optional[ResolvedModel]:
+    def _resolve(self, requested: str) -> ResolvedModel | None:
         routing = getattr(self, "_routing", None)
         if routing is None:
             routing = RoutingSnapshot.build((get_store().get_settings() or {}).get("proxy") or {})
@@ -389,7 +387,6 @@ class StudioProxyManager:
         Apply journals and startup reconciliation treat a live pid whose
         start-ticks match a receipt as the verified running revision.
         """
-        import time
         import uuid
 
         launch_id = str(uuid.uuid4().hex)
@@ -397,7 +394,7 @@ class StudioProxyManager:
         try:
             import json
 
-            with open(pending, "r", encoding="utf-8") as handle:
+            with open(pending, encoding="utf-8") as handle:
                 payload = json.load(handle)
             if (
                 isinstance(payload, dict)
@@ -415,7 +412,7 @@ class StudioProxyManager:
             start_ticks=_start_ticks(pid),
         )
 
-    def _model(self, model_id: str) -> Optional[dict[str, Any]]:
+    def _model(self, model_id: str) -> dict[str, Any] | None:
         return next(
             (
                 model
@@ -425,7 +422,7 @@ class StudioProxyManager:
             None,
         )
 
-    async def _vram_model_info(self, model_id: str) -> Optional[dict[str, Any]]:
+    async def _vram_model_info(self, model_id: str) -> dict[str, Any] | None:
         """Model row for the estimate lookup, resolved off the event loop."""
         from backend.concurrency import run_blocking
 
@@ -434,7 +431,7 @@ class StudioProxyManager:
 
 def _start_ticks(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as handle:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
             stat = handle.read()
     except OSError:
         return ""

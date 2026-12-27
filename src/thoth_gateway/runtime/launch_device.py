@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from thoth_gateway.runtime.launch_spec_models import ArgvItem, LaunchSpec
@@ -18,18 +19,18 @@ class LaunchDeviceTarget:
     """Normalized GPU/backend selection extracted from a compiled LaunchSpec."""
 
     mode: str  # "cpu", "all", or "explicit"
-    vendor: Optional[str]  # "amd", "nvidia", or None
+    vendor: str | None  # "amd", "nvidia", or None
     backend: str  # "cpu", "rocm", "cuda", "vulkan", or "unknown"
-    tokens: Tuple[str, ...] = ()
-    visible_tokens: Tuple[str, ...] = ()
-    icd_vendors: Tuple[str, ...] = ()
-    device_arg: Optional[str] = None
+    tokens: tuple[str, ...] = ()
+    visible_tokens: tuple[str, ...] = ()
+    icd_vendors: tuple[str, ...] = ()
+    device_arg: str | None = None
     is_rocm: bool = False
 
 
-def _extract_argv_flag(argv: Sequence[ArgvItem], flag: str) -> Optional[str]:
+def _extract_argv_flag(argv: Sequence[ArgvItem], flag: str) -> str | None:
     """Return the last value supplied for ``--flag val`` or ``--flag=val``."""
-    found: Optional[str] = None
+    found: str | None = None
     prefix = f"{flag}="
     items = list(argv or ())
     idx = 0
@@ -46,12 +47,12 @@ def _extract_argv_flag(argv: Sequence[ArgvItem], flag: str) -> Optional[str]:
     return found
 
 
-def _parse_visible_tokens(raw: str) -> Tuple[str, ...]:
+def _parse_visible_tokens(raw: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in str(raw or "").split(",") if part.strip())
 
 
-def _icd_vendors(vk_icd: str) -> Tuple[str, ...]:
-    vendors: List[str] = []
+def _icd_vendors(vk_icd: str) -> tuple[str, ...]:
+    vendors: list[str] = []
     for part in str(vk_icd or "").split(":"):
         lower = part.strip().lower()
         if not lower:
@@ -63,7 +64,7 @@ def _icd_vendors(vk_icd: str) -> Tuple[str, ...]:
     return tuple(vendors)
 
 
-def launch_device_target(spec: "LaunchSpec") -> LaunchDeviceTarget:
+def launch_device_target(spec: LaunchSpec) -> LaunchDeviceTarget:
     """Extract vendor-, backend-, and argv-aware device target from *spec*.
 
     Handles ROCm/HIP (``HIP_VISIBLE_DEVICES``, ``ROCR_VISIBLE_DEVICES``,
@@ -81,7 +82,7 @@ def launch_device_target(spec: "LaunchSpec") -> LaunchDeviceTarget:
     icd_vendors = _icd_vendors(vk_icd)
 
     rocm_env_present = False
-    rocm_visible_raw: Optional[str] = None
+    rocm_visible_raw: str | None = None
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
         if key in env_set and key not in env_unset:
             rocm_env_present = True
@@ -262,7 +263,7 @@ def launch_device_target(spec: "LaunchSpec") -> LaunchDeviceTarget:
     return LaunchDeviceTarget(mode="all", vendor=None, backend="unknown", tokens=("all",))
 
 
-def launch_device_selection(spec: "LaunchSpec") -> Optional[Tuple[str, ...]]:
+def launch_device_selection(spec: LaunchSpec) -> tuple[str, ...] | None:
     """Device selection of a compiled launch, or ``None`` for CPU mode.
 
     Reads the launch's environment and ``--device`` contract (CUDA, ROCm/HIP,

@@ -7,7 +7,8 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Callable, Iterable, Mapping, Optional
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 # Captured payloads are deliberately memory-only: they are never written to the
 # accounting database or logs. The window is small and bodies are capped so an
@@ -98,7 +99,7 @@ def redact_runtime_env(values: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def _capture_body_text(body: Any) -> tuple[Optional[str], bool]:
+def _capture_body_text(body: Any) -> tuple[str | None, bool]:
     if body is None or body == b"" or body == "":
         return None, False
     if isinstance(body, bytes):
@@ -109,7 +110,7 @@ def _capture_body_text(body: Any) -> tuple[Optional[str], bool]:
     return raw[:CAPTURE_MAX_BODY_BYTES].decode("utf-8", "replace"), truncated
 
 
-def _loading_progress(line: str) -> Optional[float]:
+def _loading_progress(line: str) -> float | None:
     """Parse common engine progress lines without coupling to one logger."""
     match = _PERCENT_PROGRESS.search(line)
     if match:
@@ -138,7 +139,7 @@ def describe_generation(item: Any) -> dict[str, Any]:
     ttft_samples = sorted(item.ttft_samples.values())
     decode_samples = sorted(item.decode_samples.values())
 
-    def percentile(fraction: float, values: Optional[list[float]] = None) -> Optional[float]:
+    def percentile(fraction: float, values: list[float] | None = None) -> float | None:
         values = samples if values is None else values
         if not values:
             return None
@@ -150,7 +151,7 @@ def describe_generation(item: Any) -> dict[str, Any]:
     while item.output_events and item.output_events[0][0] < now_wall - 300:
         item.output_events.popleft()
 
-    def rolling_rate(seconds: float) -> Optional[float]:
+    def rolling_rate(seconds: float) -> float | None:
         cutoff = now_wall - seconds
         tokens = sum(count for timestamp, count in item.output_events if timestamp >= cutoff)
         return tokens / seconds

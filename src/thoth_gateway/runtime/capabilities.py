@@ -9,8 +9,8 @@ revision instead of retrying it on every request.
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Mapping
 
 from thoth_gateway.dataplane.observation import (
     PROTOCOL_NATIVE_AUDIO,

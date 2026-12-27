@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
-from typing import AsyncIterator, Deque, Generic, Iterable, TypeVar
+from typing import Generic, TypeVar
 
 T = TypeVar("T")
 
@@ -32,7 +33,7 @@ class EventRing(Generic[T]):
     def __init__(self, capacity: int = 1000, overflow_limit: int = 1000) -> None:
         if capacity < 1:
             raise ValueError("capacity must be positive")
-        self._items: Deque[RingItem[T]] = deque(maxlen=capacity)
+        self._items: deque[RingItem[T]] = deque(maxlen=capacity)
         self._next = 1
         self._subscribers: set[asyncio.Queue[RingItem[T] | object]] = set()
         self._overflow_limit = max(1, overflow_limit)

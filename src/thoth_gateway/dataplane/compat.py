@@ -9,7 +9,8 @@ the dataplane owns auth, model selection and any engine forwarding.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Iterable, Mapping, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from thoth_gateway import __version__ as APP_VERSION
 
@@ -26,7 +27,7 @@ def _model_names(row: Mapping[str, Any]) -> set[str]:
     return {name for name in names if name}
 
 
-def find_model(rows: Iterable[Mapping[str, Any]], name: str) -> Optional[Mapping[str, Any]]:
+def find_model(rows: Iterable[Mapping[str, Any]], name: str) -> Mapping[str, Any] | None:
     """Find a catalog row by proxy id, catalog id, display name or alias."""
     wanted = str(name or "").strip().lower()
     if not wanted:
@@ -68,7 +69,7 @@ def openai_model_list(rows: Iterable[Mapping[str, Any]]) -> dict:
     return {"object": "list", "data": data}
 
 
-def _context_length(row: Optional[Mapping[str, Any]]) -> Optional[int]:
+def _context_length(row: Mapping[str, Any] | None) -> int | None:
     if row is None:
         return None
     value = row.get("context_length")
@@ -192,7 +193,7 @@ def lmstudio_models(rows: Iterable[Mapping[str, Any]], running_ids: Iterable[str
     return {"models": models}
 
 
-def llama_props(row: Optional[Mapping[str, Any]]) -> dict:
+def llama_props(row: Mapping[str, Any] | None) -> dict:
     """llama.cpp-compatible /props payload for a multi-engine proxy.
 
     Detection only requires ``default_generation_settings``; the remaining

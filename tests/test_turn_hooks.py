@@ -246,7 +246,6 @@ def test_manifest_loader_preserves_hooks_section(tmp_path) -> None:
 async def test_gateway_streaming_hooks_and_layer_controls() -> None:
     """Verify streaming /v1/chat/completions hooks, /api/admin/layers, and per-request headers."""
     import asyncio
-    from fastapi.responses import StreamingResponse
 
     dummy_dataplane = FastAPI()
 

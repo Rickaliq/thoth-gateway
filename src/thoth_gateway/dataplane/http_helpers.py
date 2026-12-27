@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.cookiejar import DefaultCookiePolicy
 from http.cookies import SimpleCookie
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 from urllib.parse import parse_qs, quote, unquote
 
 import httpx
@@ -52,11 +53,11 @@ class RequestDisconnected(Exception):
 @dataclass
 class ResolvedModel:
     model_id: str
-    use_model_name: Optional[str] = None
-    filters: Optional[dict] = None
-    routing_revision: Optional[str] = None
-    engine_id: Optional[str] = None
-    request_name: Optional[str] = None
+    use_model_name: str | None = None
+    filters: dict | None = None
+    routing_revision: str | None = None
+    engine_id: str | None = None
+    request_name: str | None = None
 
 
 def _quota_headers(record):
@@ -376,7 +377,7 @@ async def _json_response(
     payload: Any,
     *,
     origin: str = "",
-    extra_headers: Optional[list] = None,
+    extra_headers: list | None = None,
 ) -> None:
     body = json.dumps(payload, separators=(",", ":")).encode()
     await send(

@@ -21,8 +21,9 @@ pool can resolve catalog estimates while the event loop keeps running.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from typing import Any
 
 MIB = 1024 * 1024
 
@@ -53,7 +54,7 @@ MAX_ESTIMATE_ENTRIES = 500
 class Estimate:
     """A per-model VRAM estimate and the evidence behind it."""
 
-    mib: Optional[int]
+    mib: int | None
     source: str
 
     @property
@@ -69,7 +70,7 @@ class Estimate:
         """Whether a deficit from this estimate may refuse a start."""
         return self.source in (ESTIMATE_SETTINGS, ESTIMATE_OBSERVED)
 
-    def document(self) -> Optional[Dict[str, Any]]:
+    def document(self) -> dict[str, Any] | None:
         if self.mib is None:
             return None
         return {"mib": int(self.mib), "source": self.source}
@@ -78,18 +79,20 @@ class Estimate:
 UNKNOWN_ESTIMATE = Estimate(None, ESTIMATE_UNKNOWN)
 
 
-def weights_only_lower_bound_mib(file_size_bytes: Any) -> Optional[int]:
+def weights_only_lower_bound_mib(file_size_bytes: Any) -> int | None:
     """Model payload size in MiB, rounded up, or ``None`` for an unusable size."""
+    if isinstance(file_size_bytes, bool):
+        return None
     try:
         size = int(file_size_bytes)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if size <= 0:
         return None
     return max(MIN_ESTIMATE_MIB, int(math.ceil(size / MIB)))
 
 
-def normalize_overrides(raw: Any) -> Dict[str, int]:
+def normalize_overrides(raw: Any) -> dict[str, int]:
     """Return valid operator overrides, dropping entries the route would reject.
 
     Persisted settings are user data: an older or hand-edited document must not
@@ -98,14 +101,16 @@ def normalize_overrides(raw: Any) -> Dict[str, int]:
     """
     if not isinstance(raw, Mapping):
         return {}
-    overrides: Dict[str, int] = {}
+    overrides: dict[str, int] = {}
     for model_id, value in raw.items():
         name = str(model_id).strip()
         if not name or len(overrides) >= MAX_ESTIMATE_ENTRIES:
             continue
+        if isinstance(value, bool):
+            continue
         try:
             mib = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if not MIN_ESTIMATE_MIB <= mib <= MAX_ESTIMATE_MIB:
             continue
@@ -119,9 +124,11 @@ def normalize_mode(raw: Any) -> str:
 
 
 def normalize_safety_margin(raw: Any, default: int = DEFAULT_SAFETY_MARGIN_MIB) -> int:
+    if isinstance(raw, bool):
+        return default
     try:
         margin = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(0, min(MAX_SAFETY_MARGIN_MIB, margin))
 
@@ -129,8 +136,8 @@ def normalize_safety_margin(raw: Any, default: int = DEFAULT_SAFETY_MARGIN_MIB) 
 def resolve_estimate(
     model_id: str,
     *,
-    overrides: Optional[Mapping[str, int]] = None,
-    observed: Optional[Mapping[str, Any]] = None,
+    overrides: Mapping[str, int] | None = None,
+    observed: Mapping[str, Any] | None = None,
     file_size_bytes: Any = None,
 ) -> Estimate:
     """Resolve one model's estimate in the documented precedence order."""
@@ -140,10 +147,13 @@ def resolve_estimate(
         return Estimate(override, ESTIMATE_SETTINGS)
     observation = (observed or {}).get(name)
     observed_mib = observation.get("mib") if isinstance(observation, Mapping) else observation
-    try:
-        observed_value = int(observed_mib) if observed_mib is not None else 0
-    except (TypeError, ValueError):
+    if isinstance(observed_mib, bool):
         observed_value = 0
+    else:
+        try:
+            observed_value = int(observed_mib) if observed_mib is not None else 0
+        except (TypeError, ValueError, OverflowError):
+            observed_value = 0
     if observed_value > 0:
         return Estimate(observed_value, ESTIMATE_OBSERVED)
     lower_bound = weights_only_lower_bound_mib(file_size_bytes)

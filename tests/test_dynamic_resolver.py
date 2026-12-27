@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+
 from fastapi.testclient import TestClient
 
 from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider, parse_role_selector

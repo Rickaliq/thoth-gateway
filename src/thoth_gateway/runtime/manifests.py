@@ -12,8 +12,9 @@ import os
 import tempfile
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any
 
 from thoth_gateway.config import get_data_dir as studio_data_dir
 
@@ -29,7 +30,7 @@ class ManifestStoreError(ValueError):
 @dataclass
 class PublishedPointer:
     revision: str
-    previous_revision: Optional[str]
+    previous_revision: str | None
 
 
 def runtime_root() -> str:
@@ -93,7 +94,7 @@ def _reject_escape(root: str, path: str) -> str:
 
 
 class LaunchManifestStore:
-    def __init__(self, root: Optional[str] = None):
+    def __init__(self, root: str | None = None):
         self.root = root or runtime_root()
         os.makedirs(self.root, mode=_DIR_MODE, exist_ok=True)
 
@@ -105,7 +106,7 @@ class LaunchManifestStore:
         path = os.path.join(self.model_dir(model_id), "generations", revision)
         return _reject_escape(self.model_dir(model_id), path) if os.path.exists(path) else path
 
-    def stage(self, model_id: str, document: Dict[str, Any]) -> str:
+    def stage(self, model_id: str, document: dict[str, Any]) -> str:
         """Write a complete generation. Existing revisions are immutable."""
         revision = _validate_revision(str(document.get("revision") or ""))
         body = dict(document)
@@ -167,13 +168,13 @@ class LaunchManifestStore:
         )
         return PublishedPointer(revision=revision, previous_revision=previous)
 
-    def read_pointer(self, model_id: str) -> Optional[PublishedPointer]:
+    def read_pointer(self, model_id: str) -> PublishedPointer | None:
         path = os.path.join(self.model_dir(model_id), "active.json")
         if not os.path.isfile(path):
             return None
         _reject_escape(self.model_dir(model_id), path)
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, encoding="utf-8") as handle:
                 payload = json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
             raise ManifestStoreError(f"active pointer is unreadable: {exc}") from exc
@@ -183,13 +184,13 @@ class LaunchManifestStore:
             previous = _validate_revision(str(previous))
         return PublishedPointer(revision=revision, previous_revision=previous)
 
-    def read_manifest(self, model_id: str, revision: str) -> Dict[str, Any]:
+    def read_manifest(self, model_id: str, revision: str) -> dict[str, Any]:
         revision = _validate_revision(revision)
         path = os.path.join(self.model_dir(model_id), "generations", revision, "manifest.json")
         _reject_escape(self.model_dir(model_id), path)
         if not os.path.isfile(path):
             raise ManifestStoreError(f"manifest {revision} is missing")
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
         if not isinstance(payload, dict):
             raise ManifestStoreError("manifest must be a JSON object")
@@ -221,7 +222,7 @@ class LaunchManifestStore:
         _atomic_write(path, json.dumps(payload, sort_keys=True, indent=2) + "\n")
         return path
 
-    def read_receipts(self, model_id: str) -> List[Dict[str, Any]]:
+    def read_receipts(self, model_id: str) -> list[dict[str, Any]]:
         directory = os.path.join(self.model_dir(model_id), "launches")
         if not os.path.isdir(directory):
             return []
@@ -232,7 +233,7 @@ class LaunchManifestStore:
             path = os.path.join(directory, name)
             try:
                 _reject_escape(self.model_dir(model_id), path)
-                with open(path, "r", encoding="utf-8") as handle:
+                with open(path, encoding="utf-8") as handle:
                     payload = json.load(handle)
             except (OSError, json.JSONDecodeError, ManifestStoreError):
                 continue
@@ -240,8 +241,8 @@ class LaunchManifestStore:
                 rows.append(payload)
         return rows
 
-    def retained_revisions(self, model_id: str, extra: Optional[Iterable[str]] = None) -> Set[str]:
-        keep: Set[str] = set()
+    def retained_revisions(self, model_id: str, extra: Iterable[str] | None = None) -> set[str]:
+        keep: set[str] = set()
         pointer = None
         try:
             pointer = self.read_pointer(model_id)
@@ -256,12 +257,12 @@ class LaunchManifestStore:
                 keep.add(_validate_revision(revision))
         return keep
 
-    def garbage_collect(self, model_id: str, extra: Optional[Iterable[str]] = None) -> List[str]:
+    def garbage_collect(self, model_id: str, extra: Iterable[str] | None = None) -> list[str]:
         import shutil
 
         keep = self.retained_revisions(model_id, extra)
         directory = os.path.join(self.model_dir(model_id), "generations")
-        removed: List[str] = []
+        removed: list[str] = []
         if not os.path.isdir(directory):
             return removed
         for name in os.listdir(directory):
@@ -277,12 +278,12 @@ class LaunchManifestStore:
             removed.append(name)
         return removed
 
-    def overlapping_generations(self, path: str) -> List[Dict[str, str]]:
+    def overlapping_generations(self, path: str) -> list[dict[str, str]]:
         """Generations whose executable, cwd, argv, or file identity overlaps ``path``."""
         target = _realpath(path)
         if not target or not os.path.isdir(self.root):
             return []
-        found: List[Dict[str, str]] = []
+        found: list[dict[str, str]] = []
         for key in os.listdir(self.root):
             generations = os.path.join(self.root, key, "generations")
             if not os.path.isdir(generations):
@@ -292,7 +293,7 @@ class LaunchManifestStore:
                 if not os.path.isfile(manifest_path):
                     continue
                 try:
-                    with open(manifest_path, "r", encoding="utf-8") as handle:
+                    with open(manifest_path, encoding="utf-8") as handle:
                         payload = json.load(handle)
                 except (OSError, json.JSONDecodeError):
                     continue
@@ -311,7 +312,7 @@ class LaunchManifestStore:
                     )
         return found
 
-    def retire_overlapping_generations(self, path: str) -> List[Dict[str, str]]:
+    def retire_overlapping_generations(self, path: str) -> list[dict[str, str]]:
         """Drop generations that still point at ``path`` and repair their pointers.
 
         A live process is the caller's concern. This only removes retained
@@ -320,7 +321,7 @@ class LaunchManifestStore:
         import shutil
 
         hits = self.overlapping_generations(path)
-        by_model: Dict[str, Set[str]] = {}
+        by_model: dict[str, set[str]] = {}
         for hit in hits:
             by_model.setdefault(hit["model_id"], set()).add(hit["revision"])
         for model_id, revisions in by_model.items():
@@ -331,7 +332,7 @@ class LaunchManifestStore:
             self._forget_retired_revisions(model_id, revisions)
         return hits
 
-    def _forget_retired_revisions(self, model_id: str, revisions: Set[str]) -> None:
+    def _forget_retired_revisions(self, model_id: str, revisions: set[str]) -> None:
         pointer = None
         try:
             pointer = self.read_pointer(model_id)
@@ -371,7 +372,7 @@ class LaunchManifestStore:
             path = os.path.join(launches, name)
             try:
                 _reject_escape(self.model_dir(model_id), path)
-                with open(path, "r", encoding="utf-8") as handle:
+                with open(path, encoding="utf-8") as handle:
                     payload = json.load(handle)
             except (OSError, json.JSONDecodeError, ManifestStoreError):
                 continue
@@ -386,8 +387,8 @@ class LaunchManifestStore:
             os.path.join(self.model_dir(model_id), "generations", revision, "manifest.json")
         )
 
-    def referenced_external_paths(self) -> List[str]:
-        found: List[str] = []
+    def referenced_external_paths(self) -> list[str]:
+        found: list[str] = []
         if not os.path.isdir(self.root):
             return found
         for key in os.listdir(self.root):
@@ -399,7 +400,7 @@ class LaunchManifestStore:
                 if not os.path.isfile(manifest_path):
                     continue
                 try:
-                    with open(manifest_path, "r", encoding="utf-8") as handle:
+                    with open(manifest_path, encoding="utf-8") as handle:
                         payload = json.load(handle)
                 except (OSError, json.JSONDecodeError):
                     continue
@@ -430,10 +431,10 @@ class LaunchManifestStore:
             try:
                 fcntl.flock(fd, flag | fcntl.LOCK_NB)
                 return fd
-            except BlockingIOError:
+            except BlockingIOError as exc:
                 if time.monotonic() >= deadline:
                     os.close(fd)
-                    raise TimeoutError(f"timed out waiting for the launch gate of {model_id}")
+                    raise TimeoutError(f"timed out waiting for the launch gate of {model_id}") from exc
                 time.sleep(0.02)
 
     def release_gate(self, fd: int) -> None:
@@ -445,8 +446,8 @@ class LaunchManifestStore:
             os.close(fd)
 
 
-def _manifest_external_paths(payload: Dict[str, Any]) -> List[str]:
-    found: List[str] = []
+def _manifest_external_paths(payload: dict[str, Any]) -> list[str]:
+    found: list[str] = []
     executable = str(payload.get("executable") or "")
     if executable:
         found.append(executable)
@@ -462,7 +463,7 @@ def _manifest_external_paths(payload: Dict[str, Any]) -> List[str]:
     return found
 
 
-def _manifest_overlaps(target: str, payload: Dict[str, Any]) -> bool:
+def _manifest_overlaps(target: str, payload: dict[str, Any]) -> bool:
     for ref in _manifest_external_paths(payload):
         real = _realpath(ref)
         if real and _paths_overlap(target, real):
@@ -476,14 +477,14 @@ def _paths_overlap(left: str, right: str) -> bool:
     return left.startswith(right + os.sep) or right.startswith(left + os.sep)
 
 
-def _realpath(path: str) -> Optional[str]:
+def _realpath(path: str) -> str | None:
     try:
         return os.path.realpath(path)
     except OSError:
         return None
 
 
-def deletion_block_reason(path: str) -> Optional[str]:
+def deletion_block_reason(path: str) -> str | None:
     """Return a reason when ``path`` is still required by a retained generation."""
     if not path:
         return None
@@ -511,7 +512,7 @@ def deletion_block_reason(path: str) -> Optional[str]:
                 pointer = None
                 active = os.path.join(model_root, "active.json")
                 if os.path.isfile(active):
-                    with open(active, "r", encoding="utf-8") as handle:
+                    with open(active, encoding="utf-8") as handle:
                         payload = json.load(handle)
                     pointer = str(payload.get("revision") or "")
                     previous = str(payload.get("previous_revision") or "")
@@ -539,7 +540,7 @@ def new_launch_id() -> str:
     return uuid.uuid4().hex
 
 
-def _canonical(payload: Dict[str, Any]) -> str:
+def _canonical(payload: dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 

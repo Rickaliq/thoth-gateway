@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches pyproject.toml and CHANGELOG.md
+        id: verify
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_version = tag[1:] if tag.startswith("v") else tag
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = str(data.get("project", {}).get("version", "")).strip()
+          if pkg_version != tag_version:
+              print(f"Tag version {tag_version!r} != pyproject.toml version {pkg_version!r}", file=sys.stderr)
+              sys.exit(1)
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[{re.escape(tag_version)}\].*$", re.MULTILINE)
+          m = pattern.search(changelog)
+          if not m:
+              print(f"CHANGELOG.md missing heading '## [{tag_version}]'", file=sys.stderr)
+              sys.exit(1)
+
+          start = m.end()
+          next_m = re.search(r"^## \[", changelog[start:], re.MULTILINE)
+          notes = changelog[start : start + next_m.start()].strip() if next_m else changelog[start:].strip()
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Verified release {tag} ({pkg_version}).")
+          PY
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --notes-file release_notes.md

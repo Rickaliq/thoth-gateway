@@ -372,6 +372,7 @@ def test_realtime_websocket_has_no_hardcoded_omni_model() -> None:
 
 def test_realtime_websocket_logs_and_closes_1011_on_resolver_exception(caplog) -> None:
     import logging
+
     import pytest
     from starlette.websockets import WebSocketDisconnect
 

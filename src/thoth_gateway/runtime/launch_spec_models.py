@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any
 
 from thoth_gateway.config import VALID_ENGINE_IDS
 
@@ -23,19 +24,19 @@ _SECRET_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-ArgvItem = Union[str, Dict[str, str]]
+ArgvItem = str | dict[str, str]
 
 
 class LaunchCompileError(ValueError):
-    def __init__(self, message: str, *, field: Optional[str] = None):
+    def __init__(self, message: str, *, field: str | None = None):
         super().__init__(message)
         self.field = field
 
 
 @dataclass
 class EnvSpec:
-    set: Dict[str, str] = field(default_factory=dict)
-    unset: List[str] = field(default_factory=list)
+    set: dict[str, str] = field(default_factory=dict)
+    unset: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -44,15 +45,15 @@ class LaunchSpec:
     engine_id: str
     engine_install_id: str
     executable: str
-    argv: List[ArgvItem]
-    cwd: Optional[str]
+    argv: list[ArgvItem]
+    cwd: str | None
     env: EnvSpec
-    artifacts: Dict[str, Any] = field(default_factory=dict)
-    file_identities: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    artifacts: dict[str, Any] = field(default_factory=dict)
+    file_identities: dict[str, dict[str, Any]] = field(default_factory=dict)
     health_requires_loaded: bool = False
-    health_path: Optional[str] = None
+    health_path: str | None = None
 
-    def document(self) -> Dict[str, Any]:
+    def document(self) -> dict[str, Any]:
         artifact_digests = {
             name: artifact_digest(payload) for name, payload in sorted(self.artifacts.items())
         }
@@ -74,7 +75,7 @@ class LaunchSpec:
         return doc
 
     @classmethod
-    def from_document(cls, document: Mapping[str, Any]) -> "LaunchSpec":
+    def from_document(cls, document: Mapping[str, Any]) -> LaunchSpec:
         """Rebuild the launch selected by a published manifest.
 
         Process creation must use the generation the user published, not a
@@ -133,11 +134,11 @@ class ProxyModelSpec:
     model_id: str
     catalog_id: str
     engine_id: str
-    aliases: List[str]
-    filters: Optional[Dict[str, Any]]
-    use_model_name: Optional[str]
-    health_endpoint: Optional[str] = None
-    capabilities: Optional[Dict[str, Any]] = None
+    aliases: list[str]
+    filters: dict[str, Any] | None
+    use_model_name: str | None
+    health_endpoint: str | None = None
+    capabilities: dict[str, Any] | None = None
 
 
 @dataclass
@@ -185,7 +186,7 @@ def launch_revision(spec: LaunchSpec, *, profile_digest: str = "") -> str:
 
 def manifest_document(
     spec: LaunchSpec, revision: str, *, profile_digest: str = ""
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """On-disk manifest. ``revision`` is excluded from the hashed body."""
     body = spec.document()
     body["artifacts_inline"] = spec.artifacts
@@ -201,5 +202,5 @@ def redact_env_value(name: str, value: str) -> str:
     return value
 
 
-def redact_env_map(values: Mapping[str, str]) -> Dict[str, str]:
+def redact_env_map(values: Mapping[str, str]) -> dict[str, str]:
     return {key: redact_env_value(key, value) for key, value in values.items()}

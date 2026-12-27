@@ -7,7 +7,7 @@ import os
 import signal
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +104,12 @@ class StateLeaseStore:
         *,
         model_id: str,
         pid: int,
-        pgid: Optional[int] = None,
-        start_ticks: Optional[str] = None,
+        pgid: int | None = None,
+        start_ticks: str | None = None,
         executable: str = "",
-        ttl_seconds: Optional[float] = None,
+        ttl_seconds: float | None = None,
         owner: str = "thoth",
-        gateway_pid: Optional[int] = None,
+        gateway_pid: int | None = None,
     ) -> Path:
         now = time.time()
         ticks = start_ticks if start_ticks is not None else read_proc_start_ticks(pid)
@@ -135,8 +135,8 @@ class StateLeaseStore:
         self,
         pid: int,
         *,
-        ttl_seconds: Optional[float] = None,
-        owner: Optional[str] = None,
+        ttl_seconds: float | None = None,
+        owner: str | None = None,
         clear_expiry: bool = False,
     ) -> bool:
         path = self._lease_path(pid)
@@ -184,9 +184,9 @@ class StateLeaseStore:
     def reconcile_orphans(
         self,
         *,
-        current_gateway_pid: Optional[int] = None,
+        current_gateway_pid: int | None = None,
         kill_grace_s: float = 2.0,
-        active_pids: Optional[set[int]] = None,
+        active_pids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Reap any orphaned engine processes left behind by a crashed/restarted gateway."""
         gw_pid = int(current_gateway_pid if current_gateway_pid is not None else os.getpid())

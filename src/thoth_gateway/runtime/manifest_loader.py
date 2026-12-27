@@ -6,9 +6,10 @@ import os
 import shlex
 import socket
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any
 
 import yaml
 
@@ -26,13 +27,13 @@ class ModelEntry:
     """Single model entry parsed from thoth.yaml."""
 
     id: str
-    cmd: List[str]
-    port: Optional[int] = None
+    cmd: list[str]
+    port: int | None = None
     host: str = "127.0.0.1"
-    env: Dict[str, str] = field(default_factory=dict)
-    env_unset: List[str] = field(default_factory=list)
-    cwd: Optional[str] = None
-    aliases: List[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    env_unset: list[str] = field(default_factory=list)
+    cwd: str | None = None
+    aliases: list[str] = field(default_factory=list)
     health_path: str = "/health"
     ready_timeout: float = 300.0
     shutdown_timeout: float = 15.0
@@ -42,10 +43,10 @@ class ModelEntry:
     hardware_id: str = ""
     canonical_role_id: str = ""
     config_sha256: str = ""
-    vram_estimate_mib: Optional[int] = None
+    vram_estimate_mib: int | None = None
 
 
-def _parse_cmd(raw_cmd: Any) -> List[str]:
+def _parse_cmd(raw_cmd: Any) -> list[str]:
     if isinstance(raw_cmd, list):
         return [str(x) for x in raw_cmd]
     if isinstance(raw_cmd, str):
@@ -53,14 +54,14 @@ def _parse_cmd(raw_cmd: Any) -> List[str]:
     raise ValueError(f"Invalid cmd type: {type(raw_cmd).__name__}")
 
 
-def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEntry]]:
+def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEntry]]:
     """Load top-level settings and model entries from a thoth.yaml manifest."""
     manifest_path = Path(path)
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
     raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
-    settings: Dict[str, Any] = {}
+    settings: dict[str, Any] = {}
     if raw.get("idle_ttl_seconds") is not None:
         settings["idle_ttl_seconds"] = float(raw["idle_ttl_seconds"])
     if isinstance(raw.get("hooks"), dict):
@@ -77,7 +78,7 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
     if not models_raw:
         return settings, []
 
-    entries: List[ModelEntry] = []
+    entries: list[ModelEntry] = []
     if isinstance(models_raw, dict):
         items = [{"id": k, **(v or {})} for k, v in models_raw.items()]
     elif isinstance(models_raw, list):
@@ -91,7 +92,7 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
         if not item.get("cmd"):
             raise ValueError(f"Model '{item['id']}' is missing 'cmd'")
         raw_env = item.get("env") or {}
-        env_unset: List[str] = []
+        env_unset: list[str] = []
         if isinstance(raw_env, dict) and ("set" in raw_env or "unset" in raw_env) and isinstance(raw_env.get("set") or {}, dict):
             raw_unset = raw_env.get("unset")
             if raw_unset is not None and not isinstance(raw_unset, (list, tuple)):
@@ -130,20 +131,20 @@ def load_gateway_config(path: str | Path) -> tuple[Dict[str, Any], List[ModelEnt
     return settings, entries
 
 
-def load_manifest(path: str | Path) -> List[ModelEntry]:
+def load_manifest(path: str | Path) -> list[ModelEntry]:
     """Load and validate a thoth.yaml manifest file."""
     _, entries = load_gateway_config(path)
     return entries
 
 
-def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
+def build_launch_factory(entries: list[ModelEntry]) -> LaunchFactory:
     """Build a ProcessRegistry LaunchFactory from manifest ModelEntry items."""
-    by_id: Dict[str, ModelEntry] = {e.id: e for e in entries}
+    by_id: dict[str, ModelEntry] = {e.id: e for e in entries}
 
-    async def _launch(model_id: str) -> tuple[LaunchSpec, str, Optional[str]]:
+    async def _launch(model_id: str) -> tuple[LaunchSpec, str, str | None]:
         from thoth_gateway.runtime.launch_spec import (
-            EnvSpec,
             PORT_PLACEHOLDER,
+            EnvSpec,
         )
 
         entry = by_id.get(model_id)
@@ -153,7 +154,7 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
         port = entry.port if entry.port is not None else _pick_free_port(entry.host)
         host = entry.host
 
-        argv: List[Any] = []
+        argv: list[Any] = []
         for raw_arg in entry.cmd:
             if raw_arg == "${PORT}":
                 argv.append(PORT_PLACEHOLDER)
@@ -195,7 +196,7 @@ def build_launch_factory(entries: List[ModelEntry]) -> LaunchFactory:
     return _launch
 
 
-def build_model_resolver(entries: List[ModelEntry]) -> Callable[[str], Optional[Any]]:
+def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | None]:
     """Build a synchronous ModelResolver mapping model ids and aliases to ResolvedModel."""
     from thoth_gateway.dataplane.dataplane import ResolvedModel
     from thoth_gateway.runtime.dynamic_resolver import (
@@ -204,14 +205,13 @@ def build_model_resolver(entries: List[ModelEntry]) -> Callable[[str], Optional[
         parse_role_selector,
     )
 
-    by_id: Dict[str, ModelEntry] = {e.id: e for e in entries}
-    lookup: Dict[str, ModelEntry] = {}
+    lookup: dict[str, ModelEntry] = {}
     for entry in entries:
         lookup[entry.id] = entry
         for alias in entry.aliases:
             lookup[alias] = entry
 
-    def _resolve(requested: str) -> Optional[ResolvedModel]:
+    def _resolve(requested: str) -> ResolvedModel | None:
         entry = lookup.get(requested)
         parsed = parse_role_selector(requested)
         if entry is None and parsed is not None:
@@ -252,7 +252,7 @@ def build_model_resolver(entries: List[ModelEntry]) -> Callable[[str], Optional[
     return _resolve
 
 
-def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[str, Any]]]:
+def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[str, Any]]]:
     """Build a synchronous CatalogProvider for /v1/models."""
     models = [
         {
@@ -271,7 +271,7 @@ def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[
         for e in entries
     ]
 
-    def _catalog() -> List[Dict[str, Any]]:
+    def _catalog() -> list[dict[str, Any]]:
         return [dict(m) for m in models]
 
     return _catalog
@@ -280,17 +280,17 @@ def build_catalog_provider(entries: List[ModelEntry]) -> Callable[[], List[Dict[
 class ReloadableManifestProvider:
     """Thread-safe hot-reloadable wrapper around a thoth.yaml manifest."""
 
-    def __init__(self, config_path: str | Path, initial_entries: Optional[List[ModelEntry]] = None) -> None:
+    def __init__(self, config_path: str | Path, initial_entries: list[ModelEntry] | None = None) -> None:
         self.config_path = Path(config_path)
         self._lock = threading.Lock()
-        self._entries: List[ModelEntry] = list(initial_entries or [])
+        self._entries: list[ModelEntry] = list(initial_entries or [])
         self._resolver = build_model_resolver(self._entries)
         self._launch = build_launch_factory(self._entries)
         self._catalog = build_catalog_provider(self._entries)
-        self._settings: Dict[str, Any] = {}
+        self._settings: dict[str, Any] = {}
 
     @property
-    def entries(self) -> List[ModelEntry]:
+    def entries(self) -> list[ModelEntry]:
         with self._lock:
             return list(self._entries)
 
@@ -299,7 +299,7 @@ class ReloadableManifestProvider:
         with self._lock:
             return {e.id for e in self._entries if e.always_resident}
 
-    def reload(self) -> Dict[str, Any]:
+    def reload(self) -> dict[str, Any]:
         settings, new_entries = load_gateway_config(self.config_path)
         new_resolver = build_model_resolver(new_entries)
         new_launch = build_launch_factory(new_entries)
@@ -320,21 +320,21 @@ class ReloadableManifestProvider:
             "always_resident_models": sorted(resident),
         }
 
-    def resolve_model(self, requested: str) -> Optional[Any]:
+    def resolve_model(self, requested: str) -> Any | None:
         with self._lock:
             resolver = self._resolver
         return resolver(requested)
 
     def build_launch_factory(self) -> LaunchFactory:
-        async def _launch(model_id: str) -> tuple[LaunchSpec, str, Optional[str]]:
+        async def _launch(model_id: str) -> tuple[LaunchSpec, str, str | None]:
             with self._lock:
                 factory = self._launch
             return await factory(model_id)
 
         return _launch
 
-    def build_catalog_provider(self) -> Callable[[], List[Dict[str, Any]]]:
-        def _catalog() -> List[Dict[str, Any]]:
+    def build_catalog_provider(self) -> Callable[[], list[dict[str, Any]]]:
+        def _catalog() -> list[dict[str, Any]]:
             with self._lock:
                 cat = self._catalog
             return cat()

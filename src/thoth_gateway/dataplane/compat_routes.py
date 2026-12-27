@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import unquote
 
 import httpx
@@ -214,7 +215,7 @@ async def handle_compat_route(
 
 def select_live_compat_target(
     dp: Any, scope: dict[str, Any]
-) -> tuple[Optional[str], Optional[dict], set[str], str]:
+) -> tuple[str | None, dict | None, set[str], str]:
     """Resolve an already-running model without spawning for strict /props or /slots."""
     identity = scope.get("studio.identity") or {}
     allowed = set(identity.get("models") or [])
@@ -274,7 +275,7 @@ async def query_engine_json(
     *,
     require_dict: bool = False,
     timeout: float = 5.0,
-) -> tuple[Optional[Any], Optional[str]]:
+) -> tuple[Any | None, str | None]:
     """Query an already-ready engine for JSON; never cold-start."""
     active_fn = getattr(dp.registry, "active", None)
     generation = active_fn(model_id) if callable(active_fn) and model_id else None
@@ -492,10 +493,10 @@ async def handle_runtime_config(
     )
     ttl_seconds = getattr(generation, "ttl_seconds", None) if generation is not None else None
 
-    props_data: Optional[dict[str, Any]] = None
-    props_error: Optional[str] = None
-    slots_data: Optional[Any] = None
-    slots_error: Optional[str] = None
+    props_data: dict[str, Any] | None = None
+    props_error: str | None = None
+    slots_data: Any | None = None
+    slots_error: str | None = None
     if ready and generation is not None:
         raw_props, props_error = await dp._query_engine_json("GET", "/props", canonical_id, require_dict=True, timeout=3.0)
         if raw_props is not None:
@@ -535,7 +536,7 @@ async def handle_runtime_config(
     return True
 
 
-def resolve_override_or_active(dp: Any, model_id: str) -> Optional[ResolvedModel]:
+def resolve_override_or_active(dp: Any, model_id: str) -> ResolvedModel | None:
     """Resolve a model from spec overrides or active registry state."""
     spec_override = (
         dp.registry.get_spec_override(model_id)
@@ -552,7 +553,7 @@ def resolve_override_or_active(dp: Any, model_id: str) -> Optional[ResolvedModel
     return None
 
 
-async def compat_model(dp: Any, scope: dict[str, Any]) -> tuple[Optional[dict], list[dict]]:
+async def compat_model(dp: Any, scope: dict[str, Any]) -> tuple[dict | None, list[dict]]:
     """Select the model a model-less discovery route describes.
 
     Explicit ``?model=`` wins, then the routing default, then the single
@@ -590,8 +591,8 @@ async def compat_model(dp: Any, scope: dict[str, Any]) -> tuple[Optional[dict], 
 
 
 async def compat_engine_json(
-    dp: Any, method: str, path: str, row: Optional[dict]
-) -> Optional[dict]:
+    dp: Any, method: str, path: str, row: dict | None
+) -> dict | None:
     """Return a running engine's JSON answer for a model-less discovery route.
 
     Only an already-ready generation is consulted. A discovery probe must
@@ -625,7 +626,7 @@ async def compat_engine_json(
     return payload if isinstance(payload, dict) else None
 
 
-def permitted_catalog(dp: Any, identity: Optional[dict] = None) -> list[dict]:
+def permitted_catalog(dp: Any, identity: dict | None = None) -> list[dict]:
     rows = list(dp.catalog() if dp.catalog else [])
     allowed = set((identity or {}).get("models") or [])
     if not allowed:
@@ -639,7 +640,7 @@ def permitted_catalog(dp: Any, identity: Optional[dict] = None) -> list[dict]:
     return [row for row in rows if str(row.get("id") or "") in permitted]
 
 
-def catalog_payload(dp: Any, identity: Optional[dict] = None) -> Optional[dict]:
+def catalog_payload(dp: Any, identity: dict | None = None) -> dict | None:
     if dp.catalog is None:
         return None
     return openai_model_list(dp._permitted_catalog(identity))

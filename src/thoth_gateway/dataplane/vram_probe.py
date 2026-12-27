@@ -6,8 +6,9 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 MIB = 1024 * 1024
 #: A repeated admission within this window reuses one probe. Memory changes at
@@ -18,11 +19,11 @@ PROBE_TIMEOUT_SECONDS = 8.0
 DEFAULT_DRM_ROOT = Path("/sys/class/drm")
 
 _HW_PROBE_LOCK = threading.Lock()
-_HW_PROBE_CACHE: Optional[Dict[str, Any]] = None
+_HW_PROBE_CACHE: dict[str, Any] | None = None
 _HW_PROBE_AT: float = 0.0
 
 
-def _read_int_sysfs(path: Path) -> Optional[int]:
+def _read_int_sysfs(path: Path) -> int | None:
     try:
         text = path.read_text(encoding="utf-8").strip()
         return int(text)
@@ -30,7 +31,7 @@ def _read_int_sysfs(path: Path) -> Optional[int]:
         return None
 
 
-def _read_str_sysfs(path: Path) -> Optional[str]:
+def _read_str_sysfs(path: Path) -> str | None:
     try:
         text = path.read_text(encoding="utf-8").strip()
         return text or None
@@ -38,13 +39,13 @@ def _read_str_sysfs(path: Path) -> Optional[str]:
         return None
 
 
-def probe_amd_drm(drm_root: Path = DEFAULT_DRM_ROOT) -> List[Dict[str, Any]]:
+def probe_amd_drm(drm_root: Path = DEFAULT_DRM_ROOT) -> list[dict[str, Any]]:
     """Read AMD GPU VRAM totals/usage directly from Linux DRM sysfs."""
     root = Path(drm_root)
     if not root.is_dir():
         return []
     seen: set[str] = set()
-    gpus: List[Dict[str, Any]] = []
+    gpus: list[dict[str, Any]] = []
     vendor_index = 0
     for dev in sorted(root.glob("card*/device")):
         try:
@@ -94,9 +95,9 @@ def probe_amd_drm(drm_root: Path = DEFAULT_DRM_ROOT) -> List[Dict[str, Any]]:
 
 def probe_nvidia_smi(
     *,
-    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., Any] = subprocess.run,
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+) -> tuple[list[dict[str, Any]], str | None]:
     """Query NVIDIA GPU VRAM via ``nvidia-smi`` without external dependencies."""
     smi = which_fn("nvidia-smi")
     if not smi:
@@ -118,7 +119,7 @@ def probe_nvidia_smi(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         return [], f"nvidia-smi exited {proc.returncode}: {detail[:200]}"
-    gpus: List[Dict[str, Any]] = []
+    gpus: list[dict[str, Any]] = []
     for raw_line in (proc.stdout or "").splitlines():
         line = raw_line.strip()
         if not line:
@@ -151,13 +152,13 @@ def probe_nvidia_smi(
 def probe_all_gpus(
     drm_root: Path = DEFAULT_DRM_ROOT,
     *,
-    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    which_fn: Callable[[str], str | None] = shutil.which,
     run_fn: Callable[..., Any] = subprocess.run,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Probe AMD (DRM sysfs) and NVIDIA (nvidia-smi) GPUs into one normalized doc."""
     amd_gpus = probe_amd_drm(drm_root)
     nv_gpus, nv_err = probe_nvidia_smi(which_fn=which_fn, run_fn=run_fn)
-    combined: List[Dict[str, Any]] = []
+    combined: list[dict[str, Any]] = []
     next_idx = 0
     for item in (*amd_gpus, *nv_gpus):
         row = dict(item)
@@ -165,13 +166,13 @@ def probe_all_gpus(
         row["index"] = next_idx
         combined.append(row)
         next_idx += 1
-    tools: List[str] = []
+    tools: list[str] = []
     if amd_gpus:
         tools.append("drm")
     if nv_gpus or which_fn("nvidia-smi"):
         tools.append("nvidia-smi")
     if amd_gpus and nv_gpus:
-        vendor: Optional[str] = "mixed"
+        vendor: str | None = "mixed"
     elif amd_gpus:
         vendor = "amd"
     elif nv_gpus:
@@ -191,8 +192,8 @@ def probe_all_gpus_cached(
     ttl_seconds: float = PROBE_TTL_SECONDS,
     drm_root: Path = DEFAULT_DRM_ROOT,
     force: bool = False,
-    probe_fn: Callable[[Path], Dict[str, Any]] = probe_all_gpus,
-) -> Dict[str, Any]:
+    probe_fn: Callable[[Path], dict[str, Any]] = probe_all_gpus,
+) -> dict[str, Any]:
     """TTL-cached wrapper around ``probe_all_gpus`` for pre-spawn presence checks."""
     global _HW_PROBE_CACHE, _HW_PROBE_AT
     now = time.monotonic()

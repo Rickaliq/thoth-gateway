@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from thoth_gateway.runtime.launch_spec_models import (
+    _SECRET_NAME_RE,
     EnvSpec,
     LaunchCompileError,
-    _SECRET_NAME_RE,
 )
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -49,7 +50,7 @@ _BASELINE_KEYS = (
 _OWNED_PORT_FLAGS = frozenset({"--port", "--server-port", "--host"})
 
 
-def _launch_policy(engine: str) -> Dict[str, Any]:
+def _launch_policy(engine: str) -> dict[str, Any]:
     """The engine's declared launch policy (R5), read from its spec.
 
     Generated engines declare it in ``backend/engines/registry.py`` and the
@@ -66,12 +67,12 @@ def _cpu_supported(engine: str) -> bool:
     return bool(_launch_policy(engine).get("cpu_supported", True))
 
 
-def _gpu_only_invariants(engine: str) -> Tuple[str, ...]:
+def _gpu_only_invariants(engine: str) -> tuple[str, ...]:
     raw = _launch_policy(engine).get("gpu_only_invariants") or ()
     return tuple(str(item) for item in raw)
 
 
-def _reject_owned_flags(tokens: Sequence[Any], *, owned: Optional[set] = None) -> None:
+def _reject_owned_flags(tokens: Sequence[Any], *, owned: set | None = None) -> None:
     owned_flags = _OWNED_PORT_FLAGS if owned is None else owned
     for token in tokens:
         if not isinstance(token, str):
@@ -84,9 +85,9 @@ def _reject_owned_flags(tokens: Sequence[Any], *, owned: Optional[set] = None) -
             )
 
 
-def _user_env(config: Mapping[str, Any]) -> Tuple[Dict[str, str], List[str]]:
+def _user_env(config: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
     raw = config.get("runtime_env")
-    values: Dict[str, str] = {}
+    values: dict[str, str] = {}
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -109,7 +110,7 @@ def _user_env(config: Mapping[str, Any]) -> Tuple[Dict[str, str], List[str]]:
             "runtime_env_unset must be a list",
             field="runtime_env_unset",
         )
-    unset: List[str] = []
+    unset: list[str] = []
     for item in unset_raw:
         name = str(item).strip()
         _validate_env_name(name, field="runtime_env_unset")
@@ -133,8 +134,8 @@ def _validate_env_name(name: str, *, field: str) -> None:
         )
 
 
-def _baseline_env() -> Dict[str, str]:
-    found: Dict[str, str] = {}
+def _baseline_env() -> dict[str, str]:
+    found: dict[str, str] = {}
     for key in _BASELINE_KEYS:
         if _SECRET_NAME_RE.search(key):
             continue
@@ -145,16 +146,16 @@ def _baseline_env() -> Dict[str, str]:
     return found
 
 
-def _split_paths(value: Optional[str]) -> List[str]:
+def _split_paths(value: str | None) -> list[str]:
     if not value:
         return []
     return [part for part in str(value).split(os.pathsep) if part]
 
 
-def _compose_path(required: Sequence[str], user: Optional[str], baseline: Optional[str]) -> str:
-    ordered: List[str] = []
+def _compose_path(required: Sequence[str], user: str | None, baseline: str | None) -> str:
+    ordered: list[str] = []
     seen = set()
-    chunks: List[str] = list(required)
+    chunks: list[str] = list(required)
     if user:
         chunks.extend(_split_paths(user))
     if baseline:
@@ -181,7 +182,7 @@ def _compile_env(
         user_set.setdefault("PYTORCH_ALLOC_CONF", user_set["PYTORCH_CUDA_ALLOC_CONF"])
         user_set.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     _apply_gpu_contract(config, user_set, user_unset, engine=engine, active=active)
-    merged: Dict[str, str] = {}
+    merged: dict[str, str] = {}
     baseline = _baseline_env()
     for key, value in baseline.items():
         if key in _COMPOSITIONAL_KEYS:
@@ -264,8 +265,8 @@ def _validate_cuda_toolkit(path: str, *, field: str) -> None:
 
 def _apply_gpu_contract(
     config: Mapping[str, Any],
-    user_set: Dict[str, str],
-    user_unset: List[str],
+    user_set: dict[str, str],
+    user_unset: list[str],
     *,
     engine: str,
     active: Mapping[str, Any],
@@ -352,7 +353,7 @@ def _apply_gpu_contract(
         user_set["CUDA_VISIBLE_DEVICES"] = ""
 
 
-def _cuda_device_ids_for_engine(ordered: Sequence[str], engine: str) -> List[str]:
+def _cuda_device_ids_for_engine(ordered: Sequence[str], engine: str) -> list[str]:
     """Translate UUID selections for runtimes that only accept numeric CUDA ids."""
     if engine not in _SM70_SGLANG_ENGINES:
         return list(ordered)
@@ -373,7 +374,7 @@ def _cuda_device_ids_for_engine(ordered: Sequence[str], engine: str) -> List[str
     return [uuid_to_index.get(device, device) for device in ordered]
 
 
-def _inherit_cuda_baseline() -> Optional[str]:
+def _inherit_cuda_baseline() -> str | None:
     """Deployment CUDA visibility for inherit mode.
 
     An unset value, ``all``, or a list of every device the process can see is
@@ -480,7 +481,7 @@ def _validate_parallelism(config: Mapping[str, Any], devices: Sequence[str]) -> 
             )
 
 
-def _ld_from_lines(lines: Sequence[str]) -> List[str]:
+def _ld_from_lines(lines: Sequence[str]) -> list[str]:
     for line in lines:
         if line.startswith("LD_LIBRARY_PATH="):
             return _split_paths(line.split("=", 1)[1])

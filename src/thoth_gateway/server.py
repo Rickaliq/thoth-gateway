@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Optional
+from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -26,7 +26,7 @@ from thoth_gateway.runtime.dynamic_resolver import (
 logger = logging.getLogger(__name__)
 
 
-def _default_layer_controller(hook_pipeline: Optional[TurnHookPipeline]) -> LayerController:
+def _default_layer_controller(hook_pipeline: TurnHookPipeline | None) -> LayerController:
     hooks_enabled = bool(hook_pipeline is not None and hook_pipeline.enabled)
     cfg = hook_pipeline.config if hook_pipeline is not None else None
     defaults = LayerSettings(
@@ -42,14 +42,14 @@ def _default_layer_controller(hook_pipeline: Optional[TurnHookPipeline]) -> Laye
 
 def create_gateway_app(
     *,
-    registry: Optional[ProcessRegistry] = None,
-    dataplane: Optional[StudioDataPlane] = None,
-    key_store: Optional[KeyStore] = None,
+    registry: ProcessRegistry | None = None,
+    dataplane: StudioDataPlane | None = None,
+    key_store: KeyStore | None = None,
     dynamic_provider: Any = None,
     manifest_provider: Any = None,
-    hook_pipeline: Optional[TurnHookPipeline] = None,
-    layer_controller: Optional[LayerController] = None,
-    extra_setup: Optional[Callable[[FastAPI], None]] = None,
+    hook_pipeline: TurnHookPipeline | None = None,
+    layer_controller: LayerController | None = None,
+    extra_setup: Callable[[FastAPI], None] | None = None,
 ) -> FastAPI:
     """Build the unified single-port FastAPI application."""
     proc_registry = registry
@@ -721,6 +721,7 @@ def create_gateway_app(
             await websocket.close(code=1013, reason="ProcessRegistry is not configured")
             return
         import asyncio
+
         import websockets
 
         requested_model = str(websocket.query_params.get("model") or "").strip()

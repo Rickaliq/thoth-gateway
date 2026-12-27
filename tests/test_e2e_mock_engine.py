@@ -20,7 +20,6 @@ from thoth_gateway.runtime.manifest_loader import (
 )
 from thoth_gateway.server import create_gateway_app
 
-
 MOCK_ENGINE_SCRIPT = textwrap.dedent(
     """\
     import json

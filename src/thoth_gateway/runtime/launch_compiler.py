@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from thoth_gateway.config import VALID_ENGINE_IDS
 from thoth_gateway.runtime.launch_env import (
@@ -13,11 +14,11 @@ from thoth_gateway.runtime.launch_env import (
     _ld_from_lines,
 )
 from thoth_gateway.runtime.launch_spec_models import (
+    PORT_PLACEHOLDER,
     ArgvItem,
     CompiledModel,
     LaunchCompileError,
     LaunchSpec,
-    PORT_PLACEHOLDER,
     ProxyModelSpec,
     launch_manifests_enabled,
     launch_revision,
@@ -48,7 +49,7 @@ def format_argv(executable: str, argv: Sequence[ArgvItem]) -> str:
     return _shell_join(tokens)
 
 
-def stable_launcher_argv(model_id: str) -> List[str]:
+def stable_launcher_argv(model_id: str) -> list[str]:
     from thoth_gateway.runtime.manifests import model_runtime_dir
 
     launcher = os.path.abspath(os.path.join(os.path.dirname(__file__), "launcher.py"))
@@ -76,12 +77,13 @@ def stable_launcher_command(model_id: str) -> str:
 
 def compile_model_runtime(model: Mapping[str, Any]) -> CompiledModel:
     from backend import data_store
+    from backend.models.config import effective_model_config_from_raw
+
     from thoth_gateway.runtime.commands import (
         _model_attr,
-        request_filters_and_aliases,
         model_capabilities,
+        request_filters_and_aliases,
     )
-    from backend.models.config import effective_model_config_from_raw
 
     stable_id = data_store.resolve_model_id(model)
     if not stable_id:
@@ -121,7 +123,7 @@ def compile_model_runtime(model: Mapping[str, Any]) -> CompiledModel:
     )
 
 
-def annotate_preview(model: Mapping[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+def annotate_preview(model: Mapping[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     """Attach the native launch and routing contract to the command preview."""
     if not payload.get("ok"):
         return payload
@@ -151,7 +153,7 @@ def annotate_preview(model: Mapping[str, Any], payload: Dict[str, Any]) -> Dict[
     return payload
 
 
-def _use_model_name(model, config, stable_id: str, engine: str) -> Optional[str]:
+def _use_model_name(model, config, stable_id: str, engine: str) -> str | None:
     from thoth_gateway.runtime.commands import _model_attr
 
     if engine == "audio_cpp":
@@ -199,7 +201,7 @@ def _compile_launch(model, config: Mapping[str, Any], stable_id: str, engine: st
 
 def _compile_profile_launch(
     model, config: Mapping[str, Any], stable_id: str, engine: str
-) -> Optional[LaunchSpec]:
+) -> LaunchSpec | None:
     """Profile-driven launch for definition-backed engines (launch campaign R1).
 
     Called from two places: the GGUF branch (before the legacy GGUF
@@ -232,7 +234,7 @@ def _compile_audio(model, config, stable_id: str, engine: str = "") -> LaunchSpe
     if not raw_argv:
         raise LaunchCompileError("audio.cpp command requires server arguments")
     executable = str(raw_argv[0])
-    argv: List[ArgvItem] = []
+    argv: list[ArgvItem] = []
     macros = runtime.get("macros") or {}
     for token in raw_argv[1:]:
         text = str(token)
@@ -275,7 +277,7 @@ def _compile_audio(model, config, stable_id: str, engine: str = "") -> LaunchSpe
     )
 
 
-def _active_row(engine: str) -> Dict[str, Any]:
+def _active_row(engine: str) -> dict[str, Any]:
     from backend import data_store
 
     try:
@@ -294,7 +296,7 @@ def _install_identity(active: Mapping[str, Any], executable: str) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _file_identity(path: Optional[str]) -> Dict[str, Any]:
+def _file_identity(path: str | None) -> dict[str, Any]:
     if not path:
         return {"path": "", "present": False}
     if not os.path.isfile(path):

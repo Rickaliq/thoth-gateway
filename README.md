@@ -1,5 +1,9 @@
 # thoth-gateway
 
+[![CI](https://github.com/Rickaliq/thoth-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Rickaliq/thoth-gateway/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Rickaliq/thoth-gateway)](https://github.com/Rickaliq/thoth-gateway/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Single-port local AI model-serving gateway** with manifest-based engine supervision, GPU/VRAM admission, crash-safe process leases, dynamic role resolution, turn hooks, and a streaming ASGI dataplane for OpenAI-compatible inference.
 
 Named after **Thoth**, the ancient Egyptian deity of knowledge, writing, and measurement, `thoth-gateway` consolidates fragmented local inference endpoints (model proxy, process supervisor, VRAM admission, and auth) into one clean, MIT-licensed Python package listening on port `18380`.
@@ -108,7 +112,7 @@ Verify health, proxy status, and leases:
 
 ```bash
 curl http://127.0.0.1:18380/health
-# {"status":"ok","gateway":"thoth-gateway","version":"0.6.0"}
+# {"status":"ok","gateway":"thoth-gateway","version":"0.7.0"}
 
 curl http://127.0.0.1:18380/api/proxy
 # {"online":true,"gateway":"thoth-gateway","running":[]}
@@ -138,17 +142,41 @@ app = create_gateway_app()
 
 ---
 
+## Benchmarking with Osiris Bench
+
+Pair `thoth-gateway` with [**osiris-bench**](https://github.com/Rickaliq/osiris-bench) to run fail-closed, hash-pinned benchmark suites against any model served on port `18380`:
+
+```bash
+# Start thoth-gateway on :18380, then evaluate a served model via OpenAI-compatible API
+osiris run \
+  --model <model-id> \
+  --runtime openai_compat \
+  --base-url http://127.0.0.1:18380/v1 \
+  --role router_triage \
+  --mode remote \
+  --suite smoke
+```
+
+---
+
 ## Running Tests
 
 ```bash
-pytest -v
+uv run ruff check
+uv run pytest -v
 ```
+
+---
+
+## Ecosystem & Related Projects
+
+- [**osiris-bench**](https://github.com/Rickaliq/osiris-bench) — Fail-closed, receipt-backed LLM and CLI harness benchmarking suite (Apache-2.0) that targets `thoth-gateway` (`http://127.0.0.1:18380/v1`) or direct `llama-server` / API endpoints.
 
 ---
 
 ## Changelog & Releases
 
-See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/Rickaliq/thoth-gateway/releases) for versioned release notes.
+See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [GitHub Releases](https://github.com/Rickaliq/thoth-gateway/releases) for versioned release notes.
 
 ---
 

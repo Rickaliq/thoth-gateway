@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Any, Optional
+from typing import Any
 
 _SPLIT_RE = re.compile(r"(?<!\\)\.")
 
@@ -45,7 +45,7 @@ def _set_at(root: dict, parts: list[str], value: Any, *, only_if_absent: bool) -
     current[leaf] = value
 
 
-def apply_request_filters(payload: dict, filters: Optional[dict], requested_model: str) -> dict:
+def apply_request_filters(payload: dict, filters: dict | None, requested_model: str) -> dict:
     if not isinstance(filters, dict) or not payload:
         return payload
     params: dict = {}

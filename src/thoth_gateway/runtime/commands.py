@@ -1,31 +1,16 @@
 import asyncio
-
-
 import json
-
-
 import os
-
-
 import re
-
-
 import shlex
-
-
 import subprocess
-
-
-from typing import Any, Dict, List, Optional, Set
-
+from typing import Any
 
 try:
     from backend import data_store
     from backend.engines import params as engine_param_catalog
-    from backend.engines.registry import ENGINE_REGISTRY, GGUF_ENGINE_IDS, get_engine_spec
-    from backend.models.hub import resolve_gguf_model_path
+    from backend.engines.llama_cpp.resolve import abs_llama_binary_path as _abs_binary_path
     from backend.engines.llama_cpp.resolve import (
-        abs_llama_binary_path as _abs_binary_path,
         get_active_binary_path_for_engine,
         infer_llama_engine_for_binary,
     )
@@ -33,7 +18,9 @@ try:
         llama_help_ld_library_path,
         resolve_llama_server_invocation_paths,
     )
+    from backend.engines.registry import ENGINE_REGISTRY, GGUF_ENGINE_IDS, get_engine_spec
     from backend.models.config import effective_model_config_from_raw, merge_model_config_put
+    from backend.models.hub import resolve_gguf_model_path
     from backend.proxy.client import MODEL_START_BUDGET_SECONDS
 except ImportError:  # pragma: no cover - standalone thoth-gateway mode without llama-cpp-studio
     data_store = None  # type: ignore[assignment]
@@ -54,19 +41,18 @@ except ImportError:  # pragma: no cover - standalone thoth-gateway mode without 
 
 from logging import getLogger as get_logger
 
-
 logger = get_logger(__name__)
 
 
-def resolve_gguf_model_path_for_quant(_huggingface_id: str, _quantization: str) -> Optional[str]:
+def resolve_gguf_model_path_for_quant(_huggingface_id: str, _quantization: str) -> str | None:
     """Compatibility seam for old tests/plugins; manifests are no longer consulted."""
     return None
 
 
-_supported_flags_cache: Dict[str, Set[str]] = {}
+_supported_flags_cache: dict[str, set[str]] = {}
 
 
-_cuda_library_path_cache: Dict[str, str] = {}
+_cuda_library_path_cache: dict[str, str] = {}
 
 
 _ALLOWED_NONCANONICAL_KEYS = frozenset(
@@ -102,7 +88,7 @@ CAPCOMPAT_ENGINE_IDS = frozenset(
 _MODEL_MODALITIES = ("text", "audio", "image", "video")
 
 
-def _runtime_context_key(engine: Optional[str]) -> tuple:
+def _runtime_context_key(engine: str | None) -> tuple:
     """The model-config key carrying this engine's runtime context (R5).
 
     Read from the engine's declared ``launch_policy``; no engine-id set here.
@@ -152,10 +138,10 @@ _MODEL_MACRO_DRAFT_PATH = "studio_draft_path"
 
 
 def model_capabilities(
-    engine: Optional[str],
-    model: Optional[Dict[str, Any]] = None,
-    config: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
+    engine: str | None,
+    model: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Return model capability metadata, or None when it is unknown.
 
     With a model or config, Studio writes the modalities, reranker flag, and
@@ -170,7 +156,7 @@ def model_capabilities(
         return {"disableAuto": True}
 
     inputs, outputs, reranker = _capability_modalities(engine, model, config)
-    block: Dict[str, Any] = {}
+    block: dict[str, Any] = {}
     if inputs:
         block["in"] = inputs
     if outputs:
@@ -186,10 +172,10 @@ def model_capabilities(
 
 
 def _capability_modalities(
-    engine: Optional[str],
-    model: Optional[Dict[str, Any]],
-    config: Optional[Dict[str, Any]],
-) -> tuple[List[str], List[str], bool]:
+    engine: str | None,
+    model: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+) -> tuple[list[str], list[str], bool]:
     raw_inputs, raw_outputs = _record_modalities(model, config)
     if not raw_inputs and not raw_outputs:
         pipeline = str(_model_attr(model, "pipeline_tag") or "").strip().lower()
@@ -224,9 +210,9 @@ def _capability_modalities(
 
 
 def _record_modalities(
-    model: Optional[Dict[str, Any]],
-    config: Optional[Dict[str, Any]],
-) -> tuple[List[str], List[str]]:
+    model: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+) -> tuple[list[str], list[str]]:
     from backend.models.schema import normalize_model_record
 
     record = dict(model or {})
@@ -243,12 +229,12 @@ def _record_modalities(
     )
 
 
-def _text_generation_engine(engine: Optional[str]) -> bool:
+def _text_generation_engine(engine: str | None) -> bool:
     spec = get_engine_spec(engine)
     return bool(spec and "text-generation" in spec.tasks)
 
 
-def _embedding_model(model: Optional[Dict[str, Any]], config: Optional[Dict[str, Any]]) -> bool:
+def _embedding_model(model: dict[str, Any] | None, config: dict[str, Any] | None) -> bool:
     if (config or {}).get("embedding"):
         return True
     if not model:
@@ -259,9 +245,9 @@ def _embedding_model(model: Optional[Dict[str, Any]], config: Optional[Dict[str,
 
 
 def _reranker_model(
-    model: Optional[Dict[str, Any]],
-    config: Optional[Dict[str, Any]],
-    outputs: List[str],
+    model: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+    outputs: list[str],
 ) -> bool:
     from backend.models.schema import canonical_task
 
@@ -280,7 +266,7 @@ def _reranker_model(
 
 
 def _has_vision_projector(
-    model: Optional[Dict[str, Any]], config: Optional[Dict[str, Any]]
+    model: dict[str, Any] | None, config: dict[str, Any] | None
 ) -> bool:
     if _model_attr(model, "mmproj_filename"):
         return True
@@ -300,10 +286,10 @@ def _has_vision_projector(
 
 
 def _capability_context(
-    engine: Optional[str],
-    model: Optional[Dict[str, Any]],
-    config: Optional[Dict[str, Any]],
-) -> Optional[int]:
+    engine: str | None,
+    model: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+) -> int | None:
     from backend.utils.coercion import coerce_positive_int
 
     for key in _runtime_context_key(engine):
@@ -332,7 +318,7 @@ def infer_engine_id_for_binary(binary_path: str) -> str:
     return "llama_cpp"
 
 
-def _active_engine_entry(engine: str) -> Optional[dict]:
+def _active_engine_entry(engine: str) -> dict | None:
     store = data_store.get_store()
     active = store.get_active_engine_version(engine)
     if not active or not active.get("version"):
@@ -340,15 +326,15 @@ def _active_engine_entry(engine: str) -> Optional[dict]:
     return engine_param_catalog.get_version_entry(store, engine, active["version"])
 
 
-def _active_engine_param_index(engine: str) -> Dict[str, dict]:
+def _active_engine_param_index(engine: str) -> dict[str, dict]:
     return engine_param_catalog.param_index_from_entry(_active_engine_entry(engine))
 
 
-def resolve_llama_param_mapping_from_engine(engine: str) -> Dict[str, list]:
+def resolve_llama_param_mapping_from_engine(engine: str) -> dict[str, list]:
     return engine_param_catalog.param_mapping_from_entry(_active_engine_entry(engine))
 
 
-def supported_flags_for_llama_binary(binary_path: str) -> Set[str]:
+def supported_flags_for_llama_binary(binary_path: str) -> set[str]:
     """Prefer catalog flags for the active engine version; else parse --help."""
     eng = infer_engine_id_for_binary(binary_path)
     try:
@@ -363,7 +349,7 @@ def supported_flags_for_llama_binary(binary_path: str) -> Set[str]:
     return get_supported_flags(binary_path)
 
 
-def get_supported_flags(llama_server_path: str) -> Set[str]:
+def get_supported_flags(llama_server_path: str) -> set[str]:
     """
     Get the set of supported flags for a llama-server binary by parsing --help output.
     Results are cached per binary path.
@@ -376,7 +362,7 @@ def get_supported_flags(llama_server_path: str) -> Set[str]:
     if normalized_path in _supported_flags_cache:
         return _supported_flags_cache[normalized_path]
 
-    supported_flags: Set[str] = set()
+    supported_flags: set[str] = set()
     try:
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = llama_help_ld_library_path(work_cwd)
@@ -415,7 +401,7 @@ def is_flag_supported(
     config_key: str,
     flag_name: str,
     llama_server_path: str,
-    param_mapping: Dict[str, list],
+    param_mapping: dict[str, list],
 ) -> bool:
     """Check whether any known flag variant for a config key is supported by the binary."""
     if config_key in param_mapping:
@@ -428,7 +414,7 @@ def is_flag_supported(
     return flag_name in supported_flags_for_llama_binary(llama_server_path)
 
 
-def is_ik_llama_cpp(llama_server_path: Optional[str]) -> bool:
+def is_ik_llama_cpp(llama_server_path: str | None) -> bool:
     """Detect ik_llama.cpp using active engine rows in engines.yaml, then flag heuristics."""
     if not llama_server_path:
         return False
@@ -461,7 +447,7 @@ def is_ik_llama_cpp(llama_server_path: Optional[str]) -> bool:
     return False
 
 
-def get_param_mapping(is_ik: bool) -> Dict[str, list]:
+def get_param_mapping(is_ik: bool) -> dict[str, list]:
     engine = "ik_llama" if is_ik else "llama_cpp"
     return resolve_llama_param_mapping_from_engine(engine)
 
@@ -513,7 +499,7 @@ def _is_empty_value(value: Any) -> bool:
     return False
 
 
-def _coerce_bool(value: Any) -> Optional[bool]:
+def _coerce_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)) and value in {0, 1}:
@@ -533,7 +519,7 @@ def _quote_shell_token(token: str) -> str:
     return shlex.quote(token)
 
 
-def _shell_join(tokens: List[str]) -> str:
+def _shell_join(tokens: list[str]) -> str:
     return " ".join(_quote_shell_token(str(token)) for token in tokens)
 
 
@@ -570,7 +556,7 @@ def _json_safe_filter_value(value: Any) -> Any:
         cleaned = [_json_safe_filter_value(v) for v in value]
         return [v for v in cleaned if v is not None]
     if isinstance(value, dict):
-        out: Dict[str, Any] = {}
+        out: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k).strip()
             if not key:
@@ -590,9 +576,9 @@ def _json_safe_filter_value(value: Any) -> Any:
 def request_filters_and_aliases(
     *,
     stable_id: str,
-    config: Dict[str, Any],
-    model: Optional[Dict[str, Any]] = None,
-) -> tuple[Optional[Dict[str, Any]], List[str]]:
+    config: dict[str, Any],
+    model: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
     """Collect the real model alias and request-default filters."""
     from backend.audio.voice_presets import audio_request_defaults_to_request_params
 
@@ -609,7 +595,7 @@ def request_filters_and_aliases(
             overrides[name] = cleaned
     if overrides:
         filters = {"requestAliases": overrides}
-    request_kwargs: Dict[str, Any] = {}
+    request_kwargs: dict[str, Any] = {}
     if model and str(config.get("engine") or "") == "audio_cpp":
         from backend.reference_audio import reference_audio_storage_root
 
@@ -635,7 +621,7 @@ def request_filters_and_aliases(
                 filters["setParams"] = {**cleaned, **existing}
             else:
                 filters["setParams"] = cleaned
-    aliases: List[str] = []
+    aliases: list[str] = []
     seen = {stable_id}
     for alias in data_store.collect_model_aliases(config, stable_id):
         if alias not in seen:
@@ -644,13 +630,13 @@ def request_filters_and_aliases(
     return filters, aliases
 
 
-def _soft_default_params(params: Dict[str, Any]) -> Dict[str, Any]:
+def _soft_default_params(params: dict[str, Any]) -> dict[str, Any]:
     """Convert a JSON defaults object to Studio proxy soft filter paths.
 
     Escape literal option names such as ``family.preserve_punctuation``;
     Studio proxy uses GJSON/SJSON paths, where an unescaped dot means nesting.
     """
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
 
     def visit(value: Any, path: str) -> None:
         if isinstance(value, dict) and value:
@@ -664,7 +650,7 @@ def _soft_default_params(params: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _emit_param_tokens(key: str, value: Any, meta: dict) -> List[str]:
+def _emit_param_tokens(key: str, value: Any, meta: dict) -> list[str]:
     primary_flag = meta.get("primary_flag")
     negative_flag = meta.get("negative_flag")
     value_kind = meta.get("value_kind") or "scalar"
@@ -690,7 +676,7 @@ def _emit_param_tokens(key: str, value: Any, meta: dict) -> List[str]:
 
     if value_kind == "repeatable":
         items = value if isinstance(value, list) else [value]
-        out: List[str] = []
+        out: list[str] = []
         for item in items:
             if _is_empty_value(item):
                 continue
@@ -770,7 +756,7 @@ def _emit_param_tokens(key: str, value: Any, meta: dict) -> List[str]:
     return [str(primary_flag), str(value)]
 
 
-def _split_custom_args(raw: str) -> List[str]:
+def _split_custom_args(raw: str) -> list[str]:
     try:
         return shlex.split(raw)
     except ValueError as e:
@@ -778,13 +764,13 @@ def _split_custom_args(raw: str) -> List[str]:
 
 
 def _emit_structured_tokens(
-    config: Dict[str, Any],
+    config: dict[str, Any],
     *,
     engine: str,
-    param_index: Dict[str, dict],
-) -> List[str]:
-    unknown_keys: List[str] = []
-    tokens: List[str] = []
+    param_index: dict[str, dict],
+) -> list[str]:
+    unknown_keys: list[str] = []
+    tokens: list[str] = []
 
     for key, value in sorted((config or {}).items(), key=lambda item: item[0]):
         if key in _ALLOWED_NONCANONICAL_KEYS or _is_empty_value(value):
@@ -840,8 +826,8 @@ def _model_attr(model: Any, key: str, default: Any = None) -> Any:
 def _resolve_llama_model_source(
     model: Any,
     *,
-    fallback_model_path: Optional[str] = None,
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    fallback_model_path: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
     source = _model_attr(model, "source") or {}
     if source.get("provider") == "local" and _model_attr(model, "local_artifacts"):
         path = _model_attr(model, "local_artifacts").get("weight")
@@ -870,10 +856,10 @@ def _resolve_llama_model_source(
 
 def _resolve_companion_path(
     model: Any,
-    hf_id: Optional[str],
-    hf_repo_arg: Optional[str],
+    hf_id: str | None,
+    hf_repo_arg: str | None,
     field: str,
-) -> Optional[str]:
+) -> str | None:
     if hf_repo_arg:
         return None
     source = _model_attr(model, "source") or {}
@@ -899,20 +885,20 @@ def _resolve_companion_path(
 
 
 def _resolve_mmproj_path(
-    model: Any, hf_id: Optional[str], hf_repo_arg: Optional[str]
-) -> Optional[str]:
+    model: Any, hf_id: str | None, hf_repo_arg: str | None
+) -> str | None:
     return _resolve_companion_path(model, hf_id, hf_repo_arg, "mmproj_filename")
 
 
 def _resolve_lora_path(
-    model: Any, hf_id: Optional[str], hf_repo_arg: Optional[str]
-) -> Optional[str]:
+    model: Any, hf_id: str | None, hf_repo_arg: str | None
+) -> str | None:
     return _resolve_companion_path(model, hf_id, hf_repo_arg, "lora_filename")
 
 
 def _resolve_draft_companion(
-    model: Any, hf_id: Optional[str], hf_repo_arg: Optional[str]
-) -> tuple[Optional[str], Optional[str]]:
+    model: Any, hf_id: str | None, hf_repo_arg: str | None
+) -> tuple[str | None, str | None]:
     """Return ``(draft_path, spec_type)`` for DSpark, DFlash or MTP companions.
 
     DSpark takes precedence, then DFlash, then MTP (all share ``--model-draft``).
@@ -934,7 +920,7 @@ async def preview_model_command_async(model):
 
 
 def preview_model_command(model):
-    from thoth_gateway.runtime.launch_spec import compile_model_runtime, annotate_preview, redact_env_value
+    from thoth_gateway.runtime.launch_spec import annotate_preview, compile_model_runtime, redact_env_value
 
     try:
         compiled = compile_model_runtime(model)
