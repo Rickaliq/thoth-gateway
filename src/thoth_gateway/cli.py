@@ -107,8 +107,12 @@ async def _serve_async(
         if config_path:
             settings, entries = load_gateway_config(config_path)
 
-        effective_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
-        ttl_val = effective_ttl if effective_ttl and effective_ttl > 0 else None
+        from thoth_gateway.dataplane.runtime_defaults import RUNTIME_DEFAULTS
+
+        raw_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
+        if raw_ttl is None:
+            raw_ttl = RUNTIME_DEFAULTS["idle_ttl_seconds"]
+        ttl_val = float(raw_ttl) if float(raw_ttl) > 0 else float(RUNTIME_DEFAULTS["idle_ttl_seconds"])
         import os
         from pathlib import Path
 

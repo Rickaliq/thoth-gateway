@@ -23,6 +23,14 @@ _HW_PROBE_CACHE: dict[str, Any] | None = None
 _HW_PROBE_AT: float = 0.0
 
 
+def invalidate_hw_probe_cache() -> None:
+    """Clear the module-level hardware GPU probe cache."""
+    global _HW_PROBE_CACHE, _HW_PROBE_AT
+    with _HW_PROBE_LOCK:
+        _HW_PROBE_CACHE = None
+        _HW_PROBE_AT = 0.0
+
+
 def _read_int_sysfs(path: Path) -> int | None:
     try:
         text = path.read_text(encoding="utf-8").strip()

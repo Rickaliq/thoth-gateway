@@ -110,6 +110,7 @@ from thoth_gateway.dataplane.registry_telemetry import (
 )
 from thoth_gateway.dataplane.registry_telemetry import remember_replay_payload as _remember_replay_payload
 from thoth_gateway.dataplane.ring import EventRing
+from thoth_gateway.dataplane.runtime_defaults import RUNTIME_DEFAULTS
 from thoth_gateway.dataplane.state_lease import StateLeaseStore, read_proc_start_ticks
 from thoth_gateway.runtime.launch_spec import EnvSpec, LaunchSpec, launch_device_target
 
@@ -177,6 +178,7 @@ LaunchFactory = Callable[[str], Awaitable[tuple[LaunchSpec, str, str | None]]]
 
 class ProcessRegistry:
     MAX_LEASE_TTL_SECONDS: float = 14400.0
+    DEFAULT_IDLE_TTL_SECONDS: float = float(RUNTIME_DEFAULTS["idle_ttl_seconds"])
 
     def __init__(
         self,
@@ -326,8 +328,17 @@ class ProcessRegistry:
     def get_spec_override(self, model_id: str) -> dict[str, Any] | None:
         return self._spec_overrides.get(model_id)
 
+    def _effective_ttl_for_model(self, model_id: str, *, is_resident: bool) -> float | None:
+        if is_resident:
+            return None
+        if self.idle_ttl is not None and float(self.idle_ttl) > 0:
+            return float(self.idle_ttl)
+        return self.DEFAULT_IDLE_TTL_SECONDS
+
     def clear_spec_override(self, model_id: str) -> None:
-        self._spec_overrides.pop(model_id, None)
+        override = self._spec_overrides.pop(model_id, None)
+        if isinstance(override, dict) and override.get("granted_always_resident"):
+            self.set_always_resident(model_id, False)
 
     def set_gpu_override(self, model_id: str, target_gpu: str | None) -> str | None:
         norm = _normalize_target_gpu(target_gpu)
@@ -364,6 +375,11 @@ class ProcessRegistry:
             and existing_override.get("config_sha256") == config_sha256
         ):
             active_gen.last_used = time.monotonic()
+            if not self.is_always_resident(model_id) and active_gen.ttl_seconds is None:
+                active_gen.ttl_seconds = self._effective_ttl_for_model(
+                    model_id, is_resident=False
+                )
+                self._ensure_reaper()
             return active_gen, False
 
         self._spec_overrides[model_id] = {
@@ -678,6 +694,9 @@ class ProcessRegistry:
             preexec_fn=_make_pdeathsig_preexec(os.getpid()),
         )
         is_resident = spec.model_id in self._always_resident_models
+        effective_ttl = self._effective_ttl_for_model(
+            spec.model_id, is_resident=is_resident
+        )
         if self._lease_store is not None:
             self._lease_store.write_lease(
                 model_id=spec.model_id,
@@ -685,7 +704,7 @@ class ProcessRegistry:
                 pgid=process.pid,
                 start_ticks=read_proc_start_ticks(process.pid),
                 executable=spec.executable,
-                ttl_seconds=None if is_resident else self.idle_ttl,
+                ttl_seconds=effective_ttl,
             )
         generation = build_spawned_generation(
             spec,
@@ -696,6 +715,7 @@ class ProcessRegistry:
             target=target,
             admission_token=admission_token,
             is_resident=is_resident,
+            ttl_seconds=effective_ttl,
             vram_used_paths=vram_used_paths,
             vram_baseline_mib=vram_baseline_mib,
         )
@@ -799,6 +819,24 @@ class ProcessRegistry:
             release_admission_fn=self._release_admission,
             emit_fn=self._emit,
         )
+        await self._refresh_vram_probe()
+
+    async def _refresh_vram_probe(self) -> None:
+        vram = self._admission
+        if vram is None:
+            return
+        invalidate = getattr(vram, "invalidate_probe", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:  # teardown must not fail on observation state
+                logger.debug("Could not invalidate VRAM probe cache", exc_info=True)
+        refresh = getattr(vram, "refresh_probe", None)
+        if callable(refresh):
+            try:
+                await refresh(force=True)
+            except Exception:  # teardown must not fail on observation state
+                logger.debug("Could not refresh VRAM probe cache", exc_info=True)
 
     def _emit(self, kind: str, generation: Generation) -> None:
         self.activities.append(
@@ -885,7 +923,7 @@ class ProcessRegistry:
             self._always_resident_models,
             self._lease_store,
             model_id,
-            idle_ttl=self.idle_ttl,
+            idle_ttl=self._effective_ttl_for_model(model_id, is_resident=False),
             enabled=enabled,
         )
 

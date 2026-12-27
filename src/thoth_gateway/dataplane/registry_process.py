@@ -187,6 +187,7 @@ def build_spawned_generation(
     target: Any | None = None,
     admission_token: Any | None = None,
     is_resident: bool = False,
+    ttl_seconds: float | None = None,
     vram_used_paths: list[str] | None = None,
     vram_baseline_mib: int | None = None,
 ) -> Generation:
@@ -210,6 +211,7 @@ def build_spawned_generation(
         engine_install_id=getattr(spec, "engine_install_id", "") or "",
         admission_token=admission_token,
         always_resident=is_resident,
+        ttl_seconds=ttl_seconds,
         health_path=getattr(spec, "health_path", None) or None,
         is_rocm=resolved_target.is_rocm,
         gpu_cooldown_key=resolved_target.vendor if resolved_target.vendor in ("amd", "nvidia") else None,

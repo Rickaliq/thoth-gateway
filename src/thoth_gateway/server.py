@@ -542,7 +542,18 @@ def create_gateway_app(
             if bool(body.get("always_resident") or launch_spec.get("always_resident")) and hasattr(
                 proc_registry, "set_always_resident"
             ):
+                was_resident = (
+                    proc_registry.is_always_resident(model_id)
+                    if hasattr(proc_registry, "is_always_resident")
+                    else False
+                )
                 proc_registry.set_always_resident(model_id, True)
+                if not was_resident:
+                    spec_overrides = getattr(proc_registry, "_spec_overrides", None)
+                    if isinstance(spec_overrides, dict) and isinstance(
+                        spec_overrides.get(model_id), dict
+                    ):
+                        spec_overrides[model_id]["granted_always_resident"] = True
         finally:
             proc_registry.release(gen)
         return JSONResponse(
@@ -565,6 +576,20 @@ def create_gateway_app(
         stop_fn = getattr(proc_registry, "stop", None)
         if callable(stop_fn):
             await stop_fn(model_id)
+        vram = getattr(proc_registry, "vram", None)
+        if vram is not None:
+            invalidate = getattr(vram, "invalidate_probe", None)
+            if callable(invalidate):
+                try:
+                    invalidate()
+                except Exception:
+                    logger.debug("Could not invalidate VRAM probe cache on ensure-spec clear", exc_info=True)
+            refresh = getattr(vram, "refresh_probe", None)
+            if callable(refresh):
+                try:
+                    await refresh(force=True)
+                except Exception:
+                    logger.debug("Could not refresh VRAM probe cache on ensure-spec clear", exc_info=True)
         return JSONResponse({"ok": True, "model_id": model_id, "cleared": True}, status_code=200)
 
     @app.post("/api/admin/workstation-envelope")

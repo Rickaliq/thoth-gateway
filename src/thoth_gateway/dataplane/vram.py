@@ -55,6 +55,7 @@ from thoth_gateway.dataplane.vram_probe import (
     _HW_PROBE_LOCK,
     _read_int_sysfs,
     _read_str_sysfs,
+    invalidate_hw_probe_cache,
     probe_all_gpus as _probe_all_gpus_impl,
     probe_all_gpus_cached as _probe_all_gpus_cached_impl,
     probe_amd_drm,
@@ -167,6 +168,7 @@ class VramAdmission:
         self._last_admission: Optional[Dict[str, Any]] = None
         self._probe_result: Optional[Dict[str, Any]] = None
         self._probe_at = 0.0
+        self._probe_stale = False
         self._probe_state: Dict[str, Any] = {
             "status": "never",
             "vendor": None,
@@ -606,11 +608,31 @@ class VramAdmission:
 
     # -- probe -----------------------------------------------------------
 
+    def invalidate_probe(self) -> None:
+        """Mark the cached VRAM probe stale so the next read re-queries hardware."""
+        with self._lock:
+            self._probe_result = None
+            self._probe_at = 0.0
+            self._probe_stale = True
+        invalidate_hw_probe_cache()
+
+    async def refresh_probe(self, *, force: bool = False) -> Dict[str, Any]:
+        """Re-probe GPU VRAM when forced, invalidated, or past PROBE_TTL_SECONDS."""
+        with self._lock:
+            must_force = force or self._probe_stale
+        return await self._probe(force=must_force)
+
     async def _probe(self, *, force: bool = False) -> Dict[str, Any]:
         with self._lock:
             cached = self._probe_result
             cached_at = self._probe_at
-        if cached is not None and not force and time.monotonic() - cached_at < PROBE_TTL_SECONDS:
+            stale = self._probe_stale
+        if (
+            cached is not None
+            and not force
+            and not stale
+            and time.monotonic() - cached_at < PROBE_TTL_SECONDS
+        ):
             return dict(cached)
         try:
             raw = await asyncio.wait_for(self._probe_impl(), PROBE_TIMEOUT_SECONDS)
@@ -635,6 +657,7 @@ class VramAdmission:
         with self._lock:
             self._probe_result = result
             self._probe_at = time.monotonic()
+            self._probe_stale = False
             self._probe_state = self._probe_document(result)
         return dict(result)
 

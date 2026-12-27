@@ -331,11 +331,15 @@ def set_generation_always_resident(
     generation = active.get(model_id)
     if generation is not None:
         generation.always_resident = enabled
+        if enabled:
+            generation.ttl_seconds = None
+        elif generation.ttl_seconds is None:
+            generation.ttl_seconds = idle_ttl
         if lease_store is not None and generation.lease_expires_at is None:
             lease_store.update_lease(
                 generation.process.pid,
-                ttl_seconds=None if enabled else idle_ttl,
-                clear_expiry=enabled or (idle_ttl is None),
+                ttl_seconds=None if enabled else generation.ttl_seconds,
+                clear_expiry=enabled or (generation.ttl_seconds is None),
             )
 
 

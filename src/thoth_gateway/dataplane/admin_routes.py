@@ -270,6 +270,9 @@ async def handle_admin_route(
         vram_obj = getattr(dp.registry, "vram", None)
         vram_payload: dict[str, Any] = {"devices": []}
         if vram_obj is not None and hasattr(vram_obj, "snapshot"):
+            refresh_probe = getattr(vram_obj, "refresh_probe", None)
+            if callable(refresh_probe):
+                await refresh_probe()
             snap = vram_obj.snapshot()
             probe = snap.get("probe") or {}
             vram_payload = {
