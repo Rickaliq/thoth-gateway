@@ -183,6 +183,9 @@ def create_gateway_app(
 
     _gateway_git_sha = _detect_git_sha()
     _gateway_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    controller.set_harness_context(git_sha=_gateway_git_sha, hook_pipeline=hook_pipeline)
+    if dataplane is not None:
+        dataplane.layer_controller = controller
 
     @app.get("/health")
     def health() -> dict[str, Any]:

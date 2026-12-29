@@ -588,3 +588,77 @@ def test_interceptor_emits_x_thoth_harness_events_header() -> None:
     assert ev["surface_mode"] == "narrow_native"
     assert ev["coerced_arg"] == 1
     assert ev["output_truncated"] == 1
+    assert hdrs.get("x-thoth-harness-version", "").startswith("thoth-")
+    assert len(hdrs.get("x-thoth-harness-sha256", "")) == 64
+
+
+def test_harness_version_headers_and_fingerprint_change_with_hooks(tmp_path: Any) -> None:
+    from thoth_gateway.layers import LayerController, LayerSettings, compute_harness_fingerprint
+
+    script = tmp_path / "hook.py"
+    script.write_text("print('{}')\n", encoding="utf-8")
+    p1 = TurnHookPipeline(
+        TurnHooksConfig(
+            enabled=True,
+            static_instructions=["RULE A"],
+            pre_turn_hooks=[HookConfig(type="subprocess", command=f"python3 {script}")],
+        )
+    )
+    settings = LayerSettings()
+    ver1, sha1 = compute_harness_fingerprint(settings, git_sha="abcdef123456", hook_pipeline=p1)
+    assert ver1 == f"thoth-abcdef12-{sha1[:8]}"
+    assert len(sha1) == 64
+
+    # Same inputs are deterministic
+    ver1b, sha1b = compute_harness_fingerprint(settings, git_sha="abcdef123456", hook_pipeline=p1)
+    assert (ver1, sha1) == (ver1b, sha1b)
+
+    # Mutating hook script changes sha256
+    script.write_text("print('{\"block\": false}')\n", encoding="utf-8")
+    ver2, sha2 = compute_harness_fingerprint(settings, git_sha="abcdef123456", hook_pipeline=p1)
+    assert sha2 != sha1
+    assert ver2 != ver1
+
+    # Disabling a layer changes sha256
+    raw_settings = LayerSettings(
+        hooks_enabled=False,
+        static_instructions=False,
+        pre_turn_hooks=False,
+        on_tool_calls=False,
+        post_turn_hooks=False,
+        request_filters=False,
+    )
+    _, sha_raw = compute_harness_fingerprint(raw_settings, git_sha="abcdef123456", hook_pipeline=p1)
+    assert sha_raw != sha2
+
+    ctrl = LayerController(git_sha="abcdef123456", hook_pipeline=p1)
+    state = ctrl.get_state()
+    assert state["harness_version"] == ver2
+    assert state["harness_config_sha256"] == sha2
+    hdrs = ctrl.provenance_headers(settings, "default", harness_version=ver2, harness_sha256=sha2)
+    assert hdrs["X-Thoth-Harness-Version"] == ver2
+    assert hdrs["X-Thoth-Harness-Sha256"] == sha2
+
+
+def test_catalog_provider_and_runtime_config_expose_declared_fit() -> None:
+    from thoth_gateway.dataplane.compat_routes import extract_declared_fit
+    from thoth_gateway.runtime.manifest_loader import ModelEntry, build_catalog_provider
+
+    entries = [
+        ModelEntry(id="fit-on", cmd=["llama-server", "--fit", "on", "--fit-target", "2560"]),
+        ModelEntry(id="fit-eq-off", cmd=["llama-server", "--fit=off"]),
+        ModelEntry(id="no-fit", cmd=["llama-server", "--ctx-size", "4096"]),
+    ]
+    rows = {r["id"]: r for r in build_catalog_provider(entries)()}
+    assert rows["fit-on"]["declared_fit"] is True
+    assert rows["fit-eq-off"]["declared_fit"] is False
+    assert "declared_fit" not in rows["no-fit"]
+    assert "cmd" not in rows["fit-on"]
+
+    assert extract_declared_fit({"fit": "auto"}) is True
+    assert extract_declared_fit({"fit": "off"}) is False
+    assert extract_declared_fit({"extra_args": ["--fit", "on"]}) is True
+    assert extract_declared_fit({"argv": ["--fit=1"]}) is True
+    assert extract_declared_fit({"cmd": ["--ctx-size", "8192"]}, direct_value=True) is True
+
+

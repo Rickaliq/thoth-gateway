@@ -123,13 +123,16 @@ def register_hook_interceptor(
                     resp = JSONResponse({"error": str(exc)}, status_code=400)
                     await resp(scope, receive, send)
                     return
-                if path.startswith("/v1/"):
-                    prov_headers = layer_controller.provenance_headers(
-                        effective_settings, preset_label
-                    )
-                token = LAST_LAYER_PROVENANCE.set(
-                    layer_controller.provenance_headers(effective_settings, preset_label)
+                harness_version, harness_sha256 = layer_controller.harness_identity(effective_settings)
+                computed_prov = layer_controller.provenance_headers(
+                    effective_settings,
+                    preset_label,
+                    harness_version=harness_version,
+                    harness_sha256=harness_sha256,
                 )
+                if path.startswith("/v1/") or path.endswith("/runtime-config"):
+                    prov_headers = computed_prov
+                token = LAST_LAYER_PROVENANCE.set(computed_prov)
             if path == "/v1/chat/completions" and scope.get("method") == "POST":
                 ev_token = LAST_HARNESS_EVENTS.set(harness_events)
 

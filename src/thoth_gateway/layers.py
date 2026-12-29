@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+import hashlib
+import json
+from pathlib import Path
+import shlex
 from typing import Any
 
 from pydantic import BaseModel
@@ -112,13 +116,98 @@ def _resolve_layer_token(token: str) -> str:
     raise ValueError(f"Unknown layer name: {token!r}")
 
 
+def _resolve_hook_file_sha256(command: str | list[str] | None) -> str | None:
+    if not command:
+        return None
+    parts = shlex.split(command) if isinstance(command, str) else [str(p) for p in command]
+    for tok in parts:
+        p = Path(tok)
+        try:
+            if p.is_file():
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return None
+
+
+def _canonical_hook_entry(hook: Any) -> dict[str, Any]:
+    headers = getattr(hook, "headers", None) or {}
+    entry: dict[str, Any] = {
+        "type": str(getattr(hook, "type", "")),
+        "url": getattr(hook, "url", None),
+        "command": getattr(hook, "command", None),
+        "timeout_ms": int(getattr(hook, "timeout_ms", 0) or 0),
+        "fail_closed": bool(getattr(hook, "fail_closed", False)),
+        "header_keys": sorted(str(k).lower() for k in headers),
+    }
+    if entry["type"] == "subprocess":
+        file_sha = _resolve_hook_file_sha256(entry["command"])
+        if file_sha:
+            entry["script_sha256"] = file_sha
+    return entry
+
+
+def compute_harness_fingerprint(
+    settings: LayerSettings,
+    *,
+    git_sha: str = "unknown",
+    hook_pipeline: Any | None = None,
+) -> tuple[str, str]:
+    """Return deterministic (harness_version, harness_config_sha256) for active layers & hooks."""
+    payload: dict[str, Any] = {
+        "settings": settings.model_dump(),
+        "active_layers": LayerController.active_layer_names(settings),
+    }
+    if hook_pipeline is not None:
+        cfg = getattr(hook_pipeline, "config", None)
+        static_prefix = str(getattr(hook_pipeline, "_static_prefix", "") or "")
+        if static_prefix:
+            payload["static_prefix_sha256"] = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()
+        if cfg is not None:
+            payload["hooks_config_enabled"] = bool(getattr(cfg, "enabled", False))
+            payload["pre_turn_hooks"] = [_canonical_hook_entry(h) for h in (getattr(cfg, "pre_turn_hooks", None) or [])]
+            payload["on_tool_calls"] = [_canonical_hook_entry(h) for h in (getattr(cfg, "on_tool_calls", None) or [])]
+            payload["post_turn_hooks"] = [_canonical_hook_entry(h) for h in (getattr(cfg, "post_turn_hooks", None) or [])]
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    full_sha = hashlib.sha256(canonical).hexdigest()
+    short_git = str(git_sha or "unknown").strip()[:8] or "unknown"
+    return f"thoth-{short_git}-{full_sha[:8]}", full_sha
+
+
 class LayerController:
     """Manages global runtime layer toggles and per-request header overrides."""
 
-    def __init__(self, default_settings: LayerSettings | None = None) -> None:
+    def __init__(
+        self,
+        default_settings: LayerSettings | None = None,
+        *,
+        git_sha: str = "unknown",
+        hook_pipeline: Any | None = None,
+    ) -> None:
         self._default_settings = (default_settings or LayerSettings()).model_copy()
         self._settings = self._default_settings.model_copy()
         self._preset = "default"
+        self._git_sha = str(git_sha or "unknown").strip() or "unknown"
+        self._hook_pipeline = hook_pipeline
+
+    def set_harness_context(
+        self,
+        *,
+        git_sha: str | None = None,
+        hook_pipeline: Any | None = None,
+    ) -> None:
+        if git_sha is not None:
+            self._git_sha = str(git_sha).strip() or "unknown"
+        if hook_pipeline is not None:
+            self._hook_pipeline = hook_pipeline
+
+    def harness_identity(self, settings: LayerSettings | None = None) -> tuple[str, str]:
+        target = settings if settings is not None else self._settings
+        return compute_harness_fingerprint(
+            target,
+            git_sha=self._git_sha,
+            hook_pipeline=self._hook_pipeline,
+        )
 
     @property
     def settings(self) -> LayerSettings:
@@ -154,20 +243,34 @@ class LayerController:
         return active
 
     @classmethod
-    def provenance_headers(cls, settings: LayerSettings, preset: str) -> dict[str, str]:
+    def provenance_headers(
+        cls,
+        settings: LayerSettings,
+        preset: str,
+        *,
+        harness_version: str | None = None,
+        harness_sha256: str | None = None,
+    ) -> dict[str, str]:
         active = cls.active_layer_names(settings)
+        if not harness_version or not harness_sha256:
+            harness_version, harness_sha256 = compute_harness_fingerprint(settings)
         return {
             "X-Thoth-Layers-Active": ",".join(active) if active else "none",
             "X-Thoth-Layer-Preset": preset,
+            "X-Thoth-Harness-Version": harness_version,
+            "X-Thoth-Harness-Sha256": harness_sha256,
         }
 
     def get_state(self) -> dict[str, Any]:
         current = self._settings.model_copy()
+        harness_version, harness_sha256 = self.harness_identity(current)
         return {
             "preset": self._preset,
             "settings": current.model_dump(),
             "active_layers": self.active_layer_names(current),
             "available_presets": self.available_presets,
+            "harness_version": harness_version,
+            "harness_config_sha256": harness_sha256,
         }
 
     def update(

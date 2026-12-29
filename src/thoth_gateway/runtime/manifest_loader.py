@@ -256,8 +256,11 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
 
 def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[str, Any]]]:
     """Build a synchronous CatalogProvider for /v1/models."""
-    models = [
-        {
+    from thoth_gateway.dataplane.compat_routes import extract_declared_fit
+
+    models: list[dict[str, Any]] = []
+    for e in entries:
+        row: dict[str, Any] = {
             "id": e.id,
             "object": "model",
             "owned_by": "thoth-gateway",
@@ -270,8 +273,10 @@ def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[
             "aliases": list(e.aliases),
             "routing_aliases": list(e.aliases),
         }
-        for e in entries
-    ]
+        declared_fit = extract_declared_fit(e.cmd)
+        if declared_fit is not None:
+            row["declared_fit"] = declared_fit
+        models.append(row)
 
     def _catalog() -> list[dict[str, Any]]:
         return [dict(m) for m in models]

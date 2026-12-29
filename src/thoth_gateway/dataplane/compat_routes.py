@@ -388,6 +388,40 @@ async def handle_strict_slots(
     return True
 
 
+def extract_declared_fit(
+    *specs: Any,
+    direct_value: Any = None,
+) -> bool | None:
+    """Extract declared ``--fit`` mode from a boolean, argv list, or launch spec mapping."""
+    if isinstance(direct_value, bool):
+        return direct_value
+    for cand_spec in specs:
+        if isinstance(cand_spec, (list, tuple)):
+            toks = [str(t) for t in cand_spec]
+            for idx, tok in enumerate(toks):
+                if tok == "--fit" and idx + 1 < len(toks):
+                    return toks[idx + 1].strip().lower() in {"on", "true", "1", "auto"}
+                if tok.startswith("--fit="):
+                    return tok.split("=", 1)[1].strip().lower() in {"on", "true", "1", "auto"}
+            continue
+        if not isinstance(cand_spec, dict):
+            continue
+        fit_val = cand_spec.get("fit")
+        if isinstance(fit_val, bool):
+            return fit_val
+        if isinstance(fit_val, str) and fit_val.strip().lower() in {"on", "true", "1", "auto"}:
+            return True
+        if isinstance(fit_val, str) and fit_val.strip().lower() in {"off", "false", "0"}:
+            return False
+        for key in ("extra_args", "argv", "cmd"):
+            extra = cand_spec.get(key)
+            if isinstance(extra, (list, tuple)):
+                parsed = extract_declared_fit(extra)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
 async def handle_runtime_config(
     dp: Any,
     send: Callable,
@@ -522,6 +556,20 @@ async def handle_runtime_config(
         props_error = f"engine_not_ready:{state}"
         slots_error = f"engine_not_ready:{state}"
 
+    lc = getattr(dp, "layer_controller", None)
+    available_presets = list(lc.available_presets) if lc is not None else None
+    harness_version: str | None = None
+    harness_config_sha256: str | None = None
+    if lc is not None and hasattr(lc, "harness_identity"):
+        harness_version, harness_config_sha256 = lc.harness_identity()
+
+    declared_fit = extract_declared_fit(
+        override_ls,
+        row_dict.get("launch_spec"),
+        row_dict,
+        direct_value=row_dict.get("declared_fit"),
+    )
+
     await _json_response(
         send,
         200,
@@ -542,6 +590,10 @@ async def handle_runtime_config(
             "hardware_id": hardware_id,
             "canonical_role_id": canonical_role_id,
             "ttl_seconds": ttl_seconds,
+            **({"declared_fit": declared_fit} if declared_fit is not None else {}),
+            **({"available_presets": available_presets} if available_presets is not None else {}),
+            **({"harness_version": harness_version} if harness_version is not None else {}),
+            **({"harness_config_sha256": harness_config_sha256} if harness_config_sha256 is not None else {}),
             "props": props_data,
             "props_error": props_error,
             "slots": slots_data,
