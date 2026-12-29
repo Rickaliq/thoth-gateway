@@ -34,4 +34,5 @@
   - `vram-admission-gate` (`src/thoth_gateway/dataplane/vram.py`)
   - `state-lease-gate` (`src/thoth_gateway/dataplane/state_lease.py`)
   - `api-key-auth-gate` (`src/thoth_gateway/auth.py`)
+  - `turn-hooks-config-gate` (`src/thoth_gateway/hooks.py`)
 <!-- 0-MEGA:AUTO:END -->
