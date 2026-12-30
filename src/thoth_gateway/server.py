@@ -132,22 +132,16 @@ def create_gateway_app(
                     prov = LAST_RESOLVED_PROVENANCE.get()
                     if prov:
                         raw_headers = list(message.get("headers") or [])
-                        if prov.get("resolved_model"):
-                            raw_headers.append(
-                                (b"x-thoth-resolved-model", str(prov["resolved_model"]).encode("latin-1", errors="replace"))
-                            )
-                        if prov.get("role_id"):
-                            raw_headers.append(
-                                (b"x-thoth-role", str(prov["role_id"]).encode("latin-1", errors="replace"))
-                            )
-                        if prov.get("config_sha256"):
-                            raw_headers.append(
-                                (b"x-thoth-config-hash", str(prov["config_sha256"]).encode("latin-1", errors="replace"))
-                            )
-                        if prov.get("resolution_source"):
-                            raw_headers.append(
-                                (b"x-thoth-resolution-source", str(prov["resolution_source"]).encode("latin-1", errors="replace"))
-                            )
+                        existing_keys = {k.lower() for k, _ in raw_headers}
+                        for hdr_key, prov_key in (
+                            (b"x-thoth-resolved-model", "resolved_model"),
+                            (b"x-thoth-role", "role_id"),
+                            (b"x-thoth-config-hash", "config_sha256"),
+                            (b"x-thoth-resolution-source", "resolution_source"),
+                        ):
+                            val = prov.get(prov_key)
+                            if val and hdr_key not in existing_keys:
+                                raw_headers.append((hdr_key, str(val).encode("latin-1", errors="replace")))
                         message["headers"] = raw_headers
                 await send(message)
 

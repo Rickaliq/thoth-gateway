@@ -662,3 +662,55 @@ def test_catalog_provider_and_runtime_config_expose_declared_fit() -> None:
     assert extract_declared_fit({"cmd": ["--ctx-size", "8192"]}, direct_value=True) is True
 
 
+def test_hooked_non_streaming_preserves_resolution_provenance_headers() -> None:
+    from collections.abc import Callable
+    from typing import Any, cast
+
+    from thoth_gateway.dataplane.dataplane import StudioDataPlane
+    from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
+
+    class _FakeRegistry:
+        def snapshot(self) -> list[dict[str, Any]]:
+            return []
+
+        def reconcile_orphans(self) -> None:
+            return None
+
+    class _ProvenanceDataPlane(StudioDataPlane):
+        async def _handle(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
+            LAST_RESOLVED_PROVENANCE.set(
+                {
+                    "resolved_model": "model-x",
+                    "role_id": "mcp_agent",
+                    "config_sha256": "abc123",
+                    "resolution_source": "manifest",
+                }
+            )
+            body = b'{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    dp = _ProvenanceDataPlane(registry=cast(Any, _FakeRegistry()), resolve_model=lambda _: None)
+    pipeline = TurnHookPipeline(TurnHooksConfig(enabled=True, static_instructions=["RULE"]))
+    app = create_gateway_app(dataplane=dp, hook_pipeline=pipeline)
+    client = TestClient(app)
+    r = client.post(
+        "/v1/chat/completions",
+        headers={"X-Thoth-Layer-Preset": "benchmark_raw", "X-Thoth-Enable-Layers": "static_instructions"},
+        json={"model": "model-x", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200
+    assert r.headers.get("x-thoth-layers-active") == "static_instructions"
+    assert r.headers.get("x-thoth-resolved-model") == "model-x"
+    assert r.headers.get("x-thoth-role") == "mcp_agent"
+    assert r.headers.get("x-thoth-config-hash") == "abc123"
+    assert r.headers.get("x-thoth-resolution-source") == "manifest"
+
+
+

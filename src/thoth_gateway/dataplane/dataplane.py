@@ -232,13 +232,28 @@ class StudioDataPlane:
                 trace["status"] = message["status"]
                 trace["http_status"] = message["status"]
                 response_started = True
+                raw_headers = [
+                    *message.get("headers", []),
+                    (b"x-request-id", trace["id"].encode()),
+                    *scope.get("studio.limit_headers", []),
+                ]
+                from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
+
+                prov = LAST_RESOLVED_PROVENANCE.get()
+                if prov:
+                    existing_keys = {k.lower() for k, _ in raw_headers}
+                    for hdr_key, prov_key in (
+                        (b"x-thoth-resolved-model", "resolved_model"),
+                        (b"x-thoth-role", "role_id"),
+                        (b"x-thoth-config-hash", "config_sha256"),
+                        (b"x-thoth-resolution-source", "resolution_source"),
+                    ):
+                        val = prov.get(prov_key)
+                        if val and hdr_key not in existing_keys:
+                            raw_headers.append((hdr_key, str(val).encode("latin-1", errors="replace")))
                 message = {
                     **message,
-                    "headers": [
-                        *message.get("headers", []),
-                        (b"x-request-id", trace["id"].encode()),
-                        *scope.get("studio.limit_headers", []),
-                    ],
+                    "headers": raw_headers,
                 }
             elif message["type"] == "http.response.body":
                 trace["output_bytes"] += len(message.get("body", b""))
