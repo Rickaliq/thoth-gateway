@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from collections.abc import Callable
 from typing import Any
@@ -18,12 +20,37 @@ from thoth_gateway.dataplane.http_helpers import (
     _send_response_start,
     _strip_credential_pairs,
 )
+from thoth_gateway.dataplane.stream_guards import LoopFlagDetector
 from thoth_gateway.dataplane.trace_helpers import (
     _sync_observer,
     _touch_output_timing,
     _usage_tokens,
 )
 from thoth_gateway.dataplane.usage import UsageContentDecoder, UsageObserver
+
+
+def _remaining_budget(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _chunk_timeout(
+    *,
+    wall_deadline: float | None,
+    idle_timeout: float | None,
+    saw_first_byte: bool,
+) -> tuple[float | None, str | None]:
+    """Return ``(timeout_seconds, stop_reason_if_expired)`` for the next raw chunk."""
+    wall_rem = _remaining_budget(wall_deadline)
+    if wall_rem is not None and wall_rem <= 0:
+        return 0.0, "turn_timeout"
+    if saw_first_byte and idle_timeout is not None:
+        if wall_rem is None or idle_timeout < wall_rem:
+            return idle_timeout, "stream_stall"
+    if wall_rem is not None:
+        return wall_rem, "turn_timeout"
+    return None, None
 
 
 async def proxy_upstream(
@@ -89,8 +116,36 @@ async def proxy_upstream(
         scope.get("method", "GET"), url, headers=headers, content=body
     )
     trace = scope.get("studio.trace", {})
+    raw_wall = getattr(dp, "max_turn_wall_seconds", None)
+    wall_timeout = float(raw_wall) if isinstance(raw_wall, (int, float)) and raw_wall > 0 else None
+    raw_idle = getattr(dp, "stream_idle_timeout", None)
+    idle_timeout = float(raw_idle) if isinstance(raw_idle, (int, float)) and raw_idle > 0 else None
+    loop_flag_enabled = bool(getattr(dp, "loop_flag_enabled", True))
+    # Start the turn wall clock AFTER cold model load/queueing completes so
+    # readiness latency never eats into the generation SLA.
+    upstream_started = time.monotonic()
+    wall_deadline = (upstream_started + wall_timeout) if wall_timeout is not None else None
     try:
-        upstream = await dp.client.send(request, stream=True)
+        send_coro = dp.client.send(request, stream=True)
+        wall_rem = _remaining_budget(wall_deadline)
+        upstream = (
+            await asyncio.wait_for(send_coro, timeout=wall_rem)
+            if wall_rem is not None
+            else await send_coro
+        )
+    except asyncio.TimeoutError:
+        trace["error"] = "turn_timeout"
+        trace["stop_reason"] = "turn_timeout"
+        await _json_response(
+            send,
+            504,
+            {
+                "error": f"turn wall-clock timeout ({wall_timeout:.1f}s) exceeded",
+                "thoth_meta": {"stop_reason": "turn_timeout", "suspected_loop": False},
+            },
+            origin=origin,
+        )
+        return 504, 0, 0, 0
     except httpx.PoolTimeout as exc:
         trace["error"] = "upstream_pool_timeout"
         await _json_response(send, 429, {"error": str(exc)}, origin=origin)
@@ -110,11 +165,15 @@ async def proxy_upstream(
         output_bytes = 0
         content_type = upstream.headers.get("content-type", "").lower()
         is_sse = "text/event-stream" in content_type
+        is_json = "json" in content_type
         observer = UsageObserver(is_sse)
+        loop_detector = LoopFlagDetector(sse=is_sse) if (loop_flag_enabled and (is_sse or is_json)) else None
+        buffered_json_chunks: list[bytes] = []
+        buffered_json_bytes = 0
         trace = scope.get("studio.trace", {})
         if is_sse:
             trace["response_transport"] = "sse"
-        elif "json" in content_type:
+        elif is_json:
             trace["response_transport"] = "buffered"
         elif "text/html" in content_type:
             trace["response_transport"] = "html"
@@ -124,7 +183,7 @@ async def proxy_upstream(
         # complete body arrives, so it stays in "forwarding" (not
         # "streaming") for the whole generation.
         trace["state"] = "streaming" if is_sse else "forwarding"
-        observe_usage = "json" in content_type or is_sse
+        observe_usage = is_json or is_sse
         usage_decoder = UsageContentDecoder(
             upstream.headers.get("content-encoding", "").lower()
         )
@@ -152,7 +211,48 @@ async def proxy_upstream(
         )
         response_started = True
         request_started = scope.get("studio.started", time.monotonic())
-        async for chunk in upstream.aiter_raw():
+        raw_iter = upstream.aiter_raw().__aiter__()
+        saw_first_byte = False
+        while True:
+            timeout_s, timeout_reason = _chunk_timeout(
+                wall_deadline=wall_deadline,
+                idle_timeout=idle_timeout if is_sse else None,
+                saw_first_byte=saw_first_byte,
+            )
+            try:
+                if timeout_reason is not None and timeout_s is not None:
+                    if timeout_s <= 0:
+                        raise asyncio.TimeoutError()
+                    chunk = await asyncio.wait_for(raw_iter.__anext__(), timeout=timeout_s)
+                else:
+                    chunk = await raw_iter.__anext__()
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                stop_reason = timeout_reason or "turn_timeout"
+                trace["error"] = stop_reason
+                trace["stop_reason"] = stop_reason
+                loop_meta: dict[str, Any] = {"suspected_loop": False}
+                if loop_detector is not None:
+                    loop_detector.finish()
+                    loop_meta = loop_detector.meta()
+                    trace.update(loop_meta)
+                _sync_observer(trace, observer, usage_decoder)
+                if is_sse:
+                    meta_event = (
+                        b"data: "
+                        + json.dumps(
+                            {"thoth_meta": {"stop_reason": stop_reason, **loop_meta}},
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        + b"\n\n"
+                    )
+                    await send({"type": "http.response.body", "body": meta_event, "more_body": True})
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                else:
+                    await _late_error(send, 504, stop_reason, response_started)
+                return 504, output_bytes, observer.input_tokens, observer.output_tokens
+            saw_first_byte = True
             output_bytes += len(chunk)
             if trace.get("first_byte_ms") is None:
                 trace["first_byte_ms"] = (time.monotonic() - request_started) * 1000
@@ -160,12 +260,26 @@ async def proxy_upstream(
             if observe_usage:
                 for decoded in usage_decoder.chunks(chunk):
                     observer.feed(decoded)
+                    if loop_detector is not None:
+                        if is_sse:
+                            loop_detector.feed(decoded)
+                        elif buffered_json_bytes + len(decoded) <= 2 * 1024 * 1024:
+                            buffered_json_chunks.append(decoded)
+                            buffered_json_bytes += len(decoded)
             _touch_output_timing(trace, observer, request_started, before_events)
             _sync_observer(trace, observer, usage_decoder)
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
         before_finish = observer.output_event_count
         observer.finish()
+        if loop_detector is not None:
+            if is_sse:
+                loop_detector.finish()
+            elif buffered_json_chunks:
+                loop_detector.feed_buffered_json(b"".join(buffered_json_chunks))
+            loop_meta = loop_detector.meta()
+            if loop_meta.get("suspected_loop"):
+                trace.update(loop_meta)
         _touch_output_timing(trace, observer, request_started, before_finish)
         if upstream_path.endswith("/embeddings") and observer.input_tokens is not None:
             observer.output_tokens = 0

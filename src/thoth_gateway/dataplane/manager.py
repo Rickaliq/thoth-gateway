@@ -117,7 +117,19 @@ class StudioProxyManager:
             identity_resolver=request_identity,
             resolve_in_executor=True,
             max_queue_size=_positive_int(settings, "max_queue_size") or 100,
-            stream_idle_timeout=_positive_float(settings, "stream_idle_timeout_seconds", None),
+            stream_idle_timeout=_positive_float(
+                settings,
+                "stream_idle_timeout_seconds",
+                float(RUNTIME_DEFAULTS["stream_idle_timeout_seconds"]),
+            ),
+            max_turn_wall_seconds=_positive_float(
+                settings,
+                "max_turn_wall_seconds",
+                float(RUNTIME_DEFAULTS["max_turn_wall_seconds"]),
+            ),
+            loop_flag_enabled=bool(
+                settings.get("loop_flag_enabled", RUNTIME_DEFAULTS["loop_flag_enabled"])
+            ),
             pool_timeout=_positive_float(settings, "pool_timeout_seconds", 10),
             max_connections=_positive_int(settings, "max_connections") or 200,
             max_keepalive_connections=_positive_int(settings, "max_keepalive_connections") or 40,

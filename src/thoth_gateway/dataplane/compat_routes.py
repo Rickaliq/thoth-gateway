@@ -570,6 +570,15 @@ async def handle_runtime_config(
         direct_value=row_dict.get("declared_fit"),
     )
 
+    from thoth_gateway.dataplane.stream_guards import compute_context_slot_metrics
+
+    slot_info = compute_context_slot_metrics(
+        argv=argv,
+        props=props_data,
+        slots=slots_data if isinstance(slots_data, list) else None,
+        row=row_dict,
+    )
+
     await _json_response(
         send,
         200,
@@ -590,6 +599,19 @@ async def handle_runtime_config(
             "hardware_id": hardware_id,
             "canonical_role_id": canonical_role_id,
             "ttl_seconds": ttl_seconds,
+            **({"ctx_size": slot_info["ctx_size"]} if slot_info["ctx_size"] is not None else {}),
+            **({"parallel": slot_info["parallel"]} if slot_info["parallel"] is not None else {}),
+            **({"ctx_per_slot": slot_info["ctx_per_slot"]} if slot_info["ctx_per_slot"] is not None else {}),
+            **(
+                {"ctx_per_slot_source": slot_info["ctx_per_slot_source"]}
+                if slot_info["ctx_per_slot_source"] is not None
+                else {}
+            ),
+            **(
+                {"max_output_tokens": slot_info["max_output_tokens"]}
+                if slot_info["max_output_tokens"] is not None
+                else {}
+            ),
             **({"declared_fit": declared_fit} if declared_fit is not None else {}),
             **({"available_presets": available_presets} if available_presets is not None else {}),
             **({"harness_version": harness_version} if harness_version is not None else {}),

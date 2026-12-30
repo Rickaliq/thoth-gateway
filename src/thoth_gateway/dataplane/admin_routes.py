@@ -241,6 +241,15 @@ async def handle_admin_route(
             return True
         return await dp._handle_runtime_config(send, scope, raw_model_id, origin)
     if path == "/api/runtime/hud" and method == "GET":
+        from thoth_gateway.dataplane.stream_guards import compute_context_slot_metrics
+
+        catalog_by_id = {
+            str(item.get("id") or ""): item
+            for item in dp._permitted_catalog(scope.get("studio.identity") or {})
+            if item.get("id")
+        }
+        gen_fn = getattr(dp.registry, "generation", None)
+        active_fn = getattr(dp.registry, "active", None)
         active_models = []
         for row in visible_running():
             mid = str(row.get("model") or "")
@@ -249,6 +258,13 @@ async def handle_admin_route(
                 if hasattr(dp.registry, "get_active_gpu_target")
                 else None
             )
+            gen = (
+                gen_fn(mid)
+                if callable(gen_fn)
+                else (active_fn(mid) if callable(active_fn) else None)
+            )
+            gen_argv = getattr(gen, "launched_argv", None) if gen is not None else None
+            slot_info = compute_context_slot_metrics(argv=gen_argv, row=catalog_by_id.get(mid))
             active_models.append(
                 {
                     "model_id": mid,
@@ -260,6 +276,26 @@ async def handle_admin_route(
                     "device": gpu_target or "auto",
                     "gpu_devices": [gpu_target] if gpu_target else [],
                     "engine": row.get("engine") or "llama_cpp",
+                    **(
+                        {"ctx_size": slot_info["ctx_size"]}
+                        if slot_info["ctx_size"] is not None
+                        else {}
+                    ),
+                    **(
+                        {"parallel": slot_info["parallel"]}
+                        if slot_info["parallel"] is not None
+                        else {}
+                    ),
+                    **(
+                        {"ctx_per_slot": slot_info["ctx_per_slot"]}
+                        if slot_info["ctx_per_slot"] is not None
+                        else {}
+                    ),
+                    **(
+                        {"max_output_tokens": slot_info["max_output_tokens"]}
+                        if slot_info["max_output_tokens"] is not None
+                        else {}
+                    ),
                 }
             )
         cooldowns = (

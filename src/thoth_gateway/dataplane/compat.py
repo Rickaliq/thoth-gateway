@@ -43,12 +43,20 @@ def find_model(rows: Iterable[Mapping[str, Any]], name: str) -> Mapping[str, Any
 
 
 def openai_model(row: Mapping[str, Any], *, response_id: str = "") -> dict:
-    return {
+    from thoth_gateway.dataplane.stream_guards import compute_context_slot_metrics
+
+    slot_info = compute_context_slot_metrics(row=row)
+    payload: dict[str, Any] = {
         "id": response_id or str(row.get("id") or ""),
         "object": "model",
         "created": 0,
         "owned_by": str(row.get("engine") or "0-thoth"),
     }
+    for key in ("ctx_size", "parallel", "ctx_per_slot", "max_output_tokens"):
+        val = slot_info.get(key)
+        if val is not None:
+            payload[key] = val
+    return payload
 
 
 def openai_model_list(rows: Iterable[Mapping[str, Any]]) -> dict:

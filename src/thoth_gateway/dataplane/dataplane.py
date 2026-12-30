@@ -64,6 +64,7 @@ from thoth_gateway.dataplane.http_helpers import (
 )
 from thoth_gateway.dataplane.proxy_stream import proxy_upstream
 from thoth_gateway.dataplane.registry import ProcessRegistry, RegistryError
+from thoth_gateway.dataplane.runtime_defaults import RUNTIME_DEFAULTS
 from thoth_gateway.dataplane.trace_helpers import (
     _engine_build_label,
     _protocol_for_request,
@@ -112,7 +113,9 @@ class StudioDataPlane:
         identity_resolver: Callable | None = None,
         resolve_in_executor: bool = False,
         max_queue_size: int = 100,
-        stream_idle_timeout: float | None = None,
+        stream_idle_timeout: float | None = float(RUNTIME_DEFAULTS["stream_idle_timeout_seconds"]),
+        max_turn_wall_seconds: float | None = float(RUNTIME_DEFAULTS["max_turn_wall_seconds"]),
+        loop_flag_enabled: bool = bool(RUNTIME_DEFAULTS["loop_flag_enabled"]),
         pool_timeout: float = 10,
         max_connections: int = 200,
         max_keepalive_connections: int = 40,
@@ -126,6 +129,13 @@ class StudioDataPlane:
         self.identity_resolver = identity_resolver
         self.resolve_in_executor = resolve_in_executor
         self.request_timeout = request_timeout
+        self.stream_idle_timeout = (
+            float(stream_idle_timeout) if stream_idle_timeout and float(stream_idle_timeout) > 0 else None
+        )
+        self.max_turn_wall_seconds = (
+            float(max_turn_wall_seconds) if max_turn_wall_seconds and float(max_turn_wall_seconds) > 0 else None
+        )
+        self.loop_flag_enabled = bool(loop_flag_enabled)
         self.max_queue_size = max_queue_size
         self.max_inflight = max_connections + max_queue_size
         self._waiting = 0
@@ -160,7 +170,10 @@ class StudioDataPlane:
             cookies=CookieJar(policy=NoUpstreamCookieStorage()),
             timeout=httpx.Timeout(
                 connect=10.0,
-                read=stream_idle_timeout,
+                # Per-chunk stall watchdog is enforced in proxy_upstream after the
+                # first byte arrives so prefill latency is bounded by
+                # max_turn_wall_seconds rather than stream_idle_timeout.
+                read=None,
                 write=float(request_timeout) if request_timeout else None,
                 pool=pool_timeout,
             ),
