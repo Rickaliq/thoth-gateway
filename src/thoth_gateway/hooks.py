@@ -43,6 +43,8 @@ class HookConfig(BaseModel):
     timeout_ms: int = 5000
     fail_closed: bool = False
     headers: dict[str, str] = Field(default_factory=dict)
+    only_when_tools: bool = False
+    only_when_session_meta: bool = False
 
 
 class TurnHooksConfig(BaseModel):
@@ -278,7 +280,10 @@ class TurnHookPipeline:
         meta = _extract_model_meta(payload=current_payload, model_meta=model_meta)
 
         if run_pre:
+            has_tools = bool(current_payload.get("tools"))
             for hook in self.config.pre_turn_hooks:
+                if hook.only_when_tools and not has_tools:
+                    continue
                 try:
                     res = await self._invoke_hook(
                         hook, {"payload": current_payload, **meta}
@@ -335,11 +340,19 @@ class TurnHookPipeline:
                 current = res["tool_calls"]
         return "allow", current, None
 
-    def _fire_post_turn(self, data: dict[str, Any]) -> None:
+    def _fire_post_turn(
+        self,
+        data: dict[str, Any],
+        *,
+        has_session_meta: bool = True,
+        is_truncated: bool = False,
+    ) -> None:
         """Schedule post-turn hooks asynchronously without blocking."""
         if not self.config.post_turn_hooks:
             return
         for hook in self.config.post_turn_hooks:
+            if hook.only_when_session_meta and not has_session_meta and not is_truncated:
+                continue
             asyncio.create_task(self._safe_post_turn(hook, data))
 
     async def _safe_post_turn(self, hook: HookConfig, data: dict[str, Any]) -> None:
@@ -389,7 +402,17 @@ class TurnHookPipeline:
             if str(choices[0].get("finish_reason") or "").strip().lower() == "length":
                 _record_harness_event("output_truncated", 1)
         if run_post_turn:
-            self._fire_post_turn({"response": out, **meta})
+            has_session_meta = bool(meta.get("conversation_id") or meta.get("work_unit_id"))
+            is_truncated = bool(
+                choices
+                and isinstance(choices[0], dict)
+                and str(choices[0].get("finish_reason") or "").strip().lower() == "length"
+            )
+            self._fire_post_turn(
+                {"response": out, **meta},
+                has_session_meta=has_session_meta,
+                is_truncated=is_truncated,
+            )
         return out
 
     async def stream_with_hooks(
@@ -430,7 +453,13 @@ class TurnHookPipeline:
                     merged_meta = _extract_model_meta(
                         response=last_meta, model_meta=stream_model_meta
                     )
-                    self._fire_post_turn({"stream_completed": True, **merged_meta})
+                    has_session_meta = bool(
+                        merged_meta.get("conversation_id") or merged_meta.get("work_unit_id")
+                    )
+                    self._fire_post_turn(
+                        {"stream_completed": True, **merged_meta},
+                        has_session_meta=has_session_meta,
+                    )
                 yield raw_line
                 continue
             try:
