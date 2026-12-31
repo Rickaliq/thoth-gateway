@@ -18,7 +18,12 @@ from thoth_gateway.dataplane.http_helpers import ResolvedModel, _prepare_body
 from thoth_gateway.dataplane.proxy_stream import proxy_upstream, verify_slot_released
 from thoth_gateway.dataplane.registry import ProcessRegistry, RegistryError
 from thoth_gateway.dataplane.registry_process import Generation
-from thoth_gateway.dataplane.spec_validation import compute_spec_config_sha256
+from thoth_gateway.dataplane.spec_validation import (
+    SpecValidationError,
+    apply_model_defaults,
+    compute_spec_config_sha256,
+    validate_spec_payload,
+)
 from thoth_gateway.hooks import HookConfig, TurnHookPipeline, TurnHooksConfig
 from thoth_gateway.layers import LayerController, LayerSettings
 from thoth_gateway.runtime.manifest_loader import load_gateway_config
@@ -125,6 +130,53 @@ def test_spec_validation_rejects_unknown_keys_and_hash_mismatch_and_wires_defaul
         )
         assert r_bad.status_code == 422
         assert r_bad.json()["code"] == "invalid_launch_spec"
+
+    for effort in ("off", "xhigh", "max"):
+        r_eff = client.post(
+            "/api/admin/validate-spec",
+            json={
+                "model_id": "m1",
+                "hardware_id": "amd_vulkan",
+                "launch_spec": base_ls,
+                "thinking_defaults": {"thinking_control": "hybrid", "reasoning_effort": effort},
+            },
+        )
+        assert r_eff.status_code == 200
+        assert r_eff.json()["thinking_defaults"] == {
+            "thinking_control": "hybrid",
+            "reasoning_effort": effort,
+        }
+
+    r_bad_tc = client.post(
+        "/api/admin/validate-spec",
+        json={
+            "model_id": "m1",
+            "hardware_id": "amd_vulkan",
+            "launch_spec": base_ls,
+            "thinking_defaults": {"thinking_control": "   "},
+        },
+    )
+    assert r_bad_tc.status_code == 422
+    assert r_bad_tc.json()["code"] == "invalid_thinking_defaults"
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SpecValidationError) as exc_info:
+            validate_spec_payload(
+                {
+                    "model_id": "m1",
+                    "hardware_id": "amd_vulkan",
+                    "launch_spec": {**base_ls, "ready_timeout": non_finite},
+                }
+            )
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.code == "invalid_launch_spec"
+
+    applied = apply_model_defaults(
+        {"model": "m1", "messages": []},
+        thinking_defaults={"thinking_control": "hybrid", "reasoning_effort": "xhigh"},
+    )
+    assert "thinking_control" not in applied
+    assert applied["reasoning_effort"] == "xhigh"
 
 
 def test_prepare_body_applies_sampling_and_thinking_defaults_without_overriding() -> None:
