@@ -106,6 +106,26 @@ def test_spec_validation_rejects_unknown_keys_and_hash_mismatch_and_wires_defaul
     assert body["thinking_defaults"] == thinking
     assert body["warnings"] == []
 
+    ls_with_runtime = {**base_ls, "ready_timeout": 180.0, "vram_estimate_mib": 4096}
+    r_rt_ok = client.post(
+        "/api/admin/validate-spec",
+        json={"model_id": "m1", "hardware_id": "amd_vulkan", "launch_spec": ls_with_runtime},
+    )
+    assert r_rt_ok.status_code == 200
+
+    for bad_ls in (
+        {**base_ls, "ready_timeout": 0},
+        {**base_ls, "ready_timeout": -5},
+        {**base_ls, "vram_estimate_mib": -1},
+        {**base_ls, "vram_estimate_mib": True},
+    ):
+        r_bad = client.post(
+            "/api/admin/validate-spec",
+            json={"model_id": "m1", "hardware_id": "amd_vulkan", "launch_spec": bad_ls},
+        )
+        assert r_bad.status_code == 422
+        assert r_bad.json()["code"] == "invalid_launch_spec"
+
 
 def test_prepare_body_applies_sampling_and_thinking_defaults_without_overriding() -> None:
     resolved = ResolvedModel(

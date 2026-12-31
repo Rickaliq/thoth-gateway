@@ -38,6 +38,8 @@ ALLOWED_LAUNCH_SPEC_KEYS: frozenset[str] = frozenset(
         "file_identities",
         "health_requires_loaded",
         "health_path",
+        "ready_timeout",
+        "vram_estimate_mib",
         "always_resident",
         "sampling_defaults",
         "thinking_defaults",
@@ -90,11 +92,14 @@ ALLOWED_THINKING_DEFAULT_KEYS: frozenset[str] = frozenset(
         "budget_tokens",
         "reasoning_effort",
         "thinking",
+        "thinking_control",
         "chat_template_kwargs",
     }
 )
 
-_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "minimal", "low", "medium", "high"})
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
 
 
 class SpecValidationError(ValueError):
@@ -272,6 +277,14 @@ def validate_thinking_defaults(raw: Any) -> dict[str, Any]:
                     status_code=422,
                 )
             out[key] = v.strip().lower()
+        elif key == "thinking_control":
+            if not isinstance(v, str) or not v.strip():
+                raise SpecValidationError(
+                    "thinking_defaults.thinking_control must be a non-empty string.",
+                    code="invalid_thinking_defaults",
+                    status_code=422,
+                )
+            out[key] = v.strip()
         elif key == "thinking":
             if not isinstance(v, (bool, Mapping)):
                 raise SpecValidationError(
@@ -399,6 +412,22 @@ def validate_spec_payload(
             code="invalid_launch_spec",
             status_code=400,
         )
+    if "ready_timeout" in launch_spec and launch_spec["ready_timeout"] is not None:
+        rt = launch_spec["ready_timeout"]
+        if not _is_number(rt) or float(rt) <= 0 or float(rt) != float(rt) or float(rt) == float("inf"):
+            raise SpecValidationError(
+                "launch_spec.ready_timeout must be a positive finite number.",
+                code="invalid_launch_spec",
+                status_code=422,
+            )
+    if "vram_estimate_mib" in launch_spec and launch_spec["vram_estimate_mib"] is not None:
+        vm = launch_spec["vram_estimate_mib"]
+        if not _is_int(vm) or vm < 0:
+            raise SpecValidationError(
+                "launch_spec.vram_estimate_mib must be a non-negative integer.",
+                code="invalid_launch_spec",
+                status_code=422,
+            )
     hw_id = str(body.get("hardware_id") or launch_spec.get("hardware_id") or "").strip()
     if not hw_id or hw_id.lower() == "auto":
         raise SpecValidationError(
@@ -486,6 +515,8 @@ def apply_model_defaults(
     if thinking_defaults:
         for key, value in thinking_defaults.items():
             if value is None:
+                continue
+            if key == "thinking_control":
                 continue
             if key == "enable_thinking":
                 ctk = out.get("chat_template_kwargs")
