@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
@@ -660,11 +661,22 @@ async def handle_runtime_config(
     if used_override_argv and slot_info.get("ctx_per_slot_source") == "argv":
         slot_info["ctx_per_slot_source"] = "spec_override"
 
+    res_source = "live_process" if (state == "running" and ready) else ("spec_override" if used_override_argv else "catalog_or_manifest")
+    prov_extra_headers.append((b"x-thoth-resolution-source", res_source.encode("latin-1")))
+    try:
+        from thoth_gateway.runtime.dynamic_resolver import LAST_RESOLVED_PROVENANCE
+
+        LAST_RESOLVED_PROVENANCE.set({"source": res_source, "model_id": canonical_id})
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Failed to record LAST_RESOLVED_PROVENANCE for %s: %s", canonical_id, exc)
+
     await _json_response(
         send,
         200,
         {
             "ok": True,
+            "source": res_source,
+            "resolution_source": res_source,
             "model_id": canonical_id,
             "state": state,
             "ready": ready,
