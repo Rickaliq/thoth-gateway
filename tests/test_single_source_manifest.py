@@ -401,3 +401,104 @@ def test_realtime_websocket_logs_and_closes_1011_on_resolver_exception(caplog) -
                 pass
     assert exc_explicit.value.code == 1011
     assert "Failed to resolve model 'role:omni_sensory'" in caplog.text
+
+
+def test_manifest_alias_thinking_defaults_override_shared_model(tmp_path: Path) -> None:
+    import yaml
+
+    from thoth_gateway.runtime.manifest_loader import (
+        build_catalog_provider,
+        build_model_resolver,
+        load_gateway_config,
+    )
+
+    manifest = tmp_path / "thoth.yaml"
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "models": [
+                    {
+                        "id": "shared-qwen4",
+                        "cmd": ["/bin/echo", "${PORT}"],
+                        "aliases": [
+                            "role:coding_worker",
+                            "role:coding_worker@rx6800_hip",
+                            "role:summarizer_reducer",
+                            "role:summarizer_reducer@rx6800_hip",
+                        ],
+                        "thinking_defaults": {
+                            "thinking_control": "hybrid",
+                            "enable_thinking": True,
+                            "reasoning_effort": "high",
+                        },
+                        "alias_thinking_defaults": {
+                            "role:summarizer_reducer": {
+                                "thinking_control": "hybrid",
+                                "enable_thinking": False,
+                                "reasoning_effort": "off",
+                            },
+                            "role:summarizer_reducer@rx6800_hip": {
+                                "thinking_control": "hybrid",
+                                "enable_thinking": False,
+                                "reasoning_effort": "off",
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _, entries = load_gateway_config(manifest)
+    resolver = build_model_resolver(entries)
+
+    assert resolver("shared-qwen4").thinking_defaults == {
+        "thinking_control": "hybrid",
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+    }
+    assert resolver("role:coding_worker").thinking_defaults == {
+        "thinking_control": "hybrid",
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+    }
+    assert resolver("role:summarizer_reducer").thinking_defaults == {
+        "thinking_control": "hybrid",
+        "enable_thinking": False,
+        "reasoning_effort": "off",
+    }
+    assert resolver("role:summarizer_reducer@rx6800_hip").thinking_defaults == {
+        "thinking_control": "hybrid",
+        "enable_thinking": False,
+        "reasoning_effort": "off",
+    }
+    assert resolver("role:summarizer_reducer@auto").thinking_defaults == {
+        "thinking_control": "hybrid",
+        "enable_thinking": False,
+        "reasoning_effort": "off",
+    }
+    catalog = build_catalog_provider(entries)()
+    assert "role:summarizer_reducer" in catalog[0]["alias_thinking_defaults"]
+
+    bad_manifest = tmp_path / "bad_thoth.yaml"
+    bad_manifest.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "models": [
+                    {
+                        "id": "bad",
+                        "cmd": ["/bin/echo"],
+                        "alias_thinking_defaults": "not-a-mapping",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    import pytest
+
+    with pytest.raises(ValueError, match="alias_thinking_defaults must be a mapping"):
+        load_gateway_config(bad_manifest)

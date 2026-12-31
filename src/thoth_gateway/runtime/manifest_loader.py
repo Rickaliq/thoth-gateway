@@ -65,6 +65,7 @@ class ModelEntry:
     vram_estimate_mib: int | None = None
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     thinking_defaults: dict[str, Any] = field(default_factory=dict)
+    alias_thinking_defaults: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _parse_cmd(raw_cmd: Any) -> list[str]:
@@ -164,6 +165,20 @@ def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEnt
         else:
             env = {}
         aliases = [str(a) for a in (item.get("aliases") or [])]
+        raw_alias_td = item.get("alias_thinking_defaults")
+        alias_thinking_defaults: dict[str, dict[str, Any]] = {}
+        if raw_alias_td is not None:
+            if not isinstance(raw_alias_td, dict):
+                raise ValueError(
+                    f"Model '{item['id']}' alias_thinking_defaults must be a mapping"
+                )
+            for raw_alias_key, raw_alias_val in raw_alias_td.items():
+                alias_key = str(raw_alias_key).strip()
+                if not alias_key:
+                    continue
+                validated_alias_td = validate_thinking_defaults(raw_alias_val)
+                if validated_alias_td:
+                    alias_thinking_defaults[alias_key] = validated_alias_td
         port_val = item.get("port")
         vram_est = item.get("vram_estimate_mib")
         entries.append(
@@ -188,6 +203,7 @@ def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEnt
                 vram_estimate_mib=int(vram_est) if vram_est is not None else None,
                 sampling_defaults=validate_sampling_defaults(item.get("sampling_defaults")),
                 thinking_defaults=validate_thinking_defaults(item.get("thinking_defaults")),
+                alias_thinking_defaults=alias_thinking_defaults,
             )
         )
     return settings, entries
@@ -277,13 +293,16 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
 
     def _resolve(requested: str) -> ResolvedModel | None:
         entry = lookup.get(requested)
+        matched_alias = requested if entry is not None else ""
         parsed = parse_role_selector(requested)
         if entry is None and parsed is not None:
             role_id, hw_id = parsed
-            if hw_id == "auto":
-                entry = lookup.get(f"role:{role_id}")
-            else:
-                entry = lookup.get(f"role:{role_id}@{hw_id}")
+            candidate_alias = (
+                f"role:{role_id}" if hw_id == "auto" else f"role:{role_id}@{hw_id}"
+            )
+            entry = lookup.get(candidate_alias)
+            if entry is not None:
+                matched_alias = candidate_alias
         if entry is None:
             if parsed is not None:
                 role_id, hw_id = parsed
@@ -305,6 +324,11 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
             "config_sha256": entry.config_sha256,
             "resolution_source": "manifest",
         })
+        effective_thinking = (
+            entry.alias_thinking_defaults.get(matched_alias)
+            or entry.alias_thinking_defaults.get(requested)
+            or entry.thinking_defaults
+        )
         return ResolvedModel(
             model_id=entry.id,
             use_model_name=entry.id,
@@ -312,7 +336,7 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
             request_name=requested,
             routing_revision=entry.config_sha256 or None,
             sampling_defaults=dict(entry.sampling_defaults) or None,
-            thinking_defaults=dict(entry.thinking_defaults) or None,
+            thinking_defaults=dict(effective_thinking) or None,
         )
 
     return _resolve
@@ -339,6 +363,11 @@ def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[
             "routing_aliases": list(e.aliases),
             **({"sampling_defaults": dict(e.sampling_defaults)} if e.sampling_defaults else {}),
             **({"thinking_defaults": dict(e.thinking_defaults)} if e.thinking_defaults else {}),
+            **(
+                {"alias_thinking_defaults": {k: dict(v) for k, v in e.alias_thinking_defaults.items()}}
+                if e.alias_thinking_defaults
+                else {}
+            ),
         }
         declared_fit = extract_declared_fit(e.cmd)
         if declared_fit is not None:
