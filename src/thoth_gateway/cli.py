@@ -17,6 +17,25 @@ from thoth_gateway.config import DEFAULT_HOST, DEFAULT_PORT
 from thoth_gateway.server import create_gateway_app
 
 
+DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT = 10
+
+
+def _build_uvicorn_config(
+    app,
+    *,
+    host: str,
+    port: int,
+    graceful_shutdown_timeout: int = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+) -> uvicorn.Config:
+    return uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=graceful_shutdown_timeout,
+    )
+
+
 def _gguf_file_size_from_cmd(cmd: list[str]) -> int | None:
     idx = 0
     while idx < len(cmd):
@@ -243,7 +262,7 @@ async def _serve_async(
         _pkg_logger.addHandler(_handler)
 
     servers = [
-        uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info")),
+        uvicorn.Server(_build_uvicorn_config(app, host=host, port=port)),
     ]
     try:
         await asyncio.gather(*(srv.serve() for srv in servers))

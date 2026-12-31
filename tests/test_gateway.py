@@ -136,3 +136,21 @@ def test_registry_error_response_and_runtime_hud(tmp_path: Path) -> None:
     assert body["ok"] is True
     assert body["thoth_online"] is True
     assert isinstance(body["active_models"], list)
+
+
+def test_uvicorn_and_systemd_have_bounded_shutdown() -> None:
+    import configparser
+
+    from thoth_gateway.cli import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, _build_uvicorn_config
+
+    cfg = _build_uvicorn_config(create_gateway_app(), host="127.0.0.1", port=18380)
+    assert cfg.timeout_graceful_shutdown == DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT
+    assert 0 < cfg.timeout_graceful_shutdown <= 15
+
+    unit_path = Path(__file__).resolve().parents[1] / "systemd" / "0-thoth-gateway.service"
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.read(unit_path, encoding="utf-8")
+    raw_stop = parser.get("Service", "TimeoutStopSec")
+    stop_seconds = int(raw_stop.rstrip("s"))
+    assert stop_seconds > cfg.timeout_graceful_shutdown
+    assert stop_seconds <= 30

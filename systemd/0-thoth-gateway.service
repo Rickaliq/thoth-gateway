@@ -13,6 +13,7 @@ Environment=THOTH_HOOKS_CONFIG=%h/.config/thoth-gateway/thoth-hooks.yaml
 ExecStart=%h/Documents/0-mega-workspace/projects/0-thoth/.venv/bin/python -m thoth_gateway.cli serve --config %h/Documents/0-mega-workspace/projects/0-thoth/thoth.yaml --port 18380
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=25
 
 [Install]
 WantedBy=default.target
