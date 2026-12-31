@@ -19,7 +19,7 @@ from thoth_gateway.dataplane.stream_guards import (
 
 def _sse_chunk(delta: dict, *, finish_reason: str | None = None) -> bytes:
     payload = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
-    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+    return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 class _StubRegistry:

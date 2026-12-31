@@ -217,6 +217,8 @@ class ProcessRegistry:
         self._stops: dict[str, asyncio.Task] = {}
         self._failed: dict[str, Generation] = {}
         self._request_slots: dict[str, asyncio.Semaphore] = {}
+        self._request_slot_limits: dict[str, int] = {}
+        self._request_slot_inflight: dict[str, int] = {}
         # Generations whose process is spawned but not yet ready. Reported in
         # snapshots with llama-swap's "loading" state.
         self._starting: dict[str, Generation] = {}
@@ -389,12 +391,15 @@ class ProcessRegistry:
 
         Returns ``(generation, reloaded)``.
         """
+        norm_sha = str(config_sha256 or "").strip()
+        if not norm_sha:
+            raise RegistryError("config_sha256 is required for ensure_spec")
         existing_override = self._spec_overrides.get(model_id) or {}
         active_gen = self.active(model_id)
-        if (
-            active_gen is not None
-            and config_sha256
-            and existing_override.get("config_sha256") == config_sha256
+        active_sha = str(getattr(active_gen, "config_sha256", "") or "").strip() if active_gen is not None else ""
+        if active_gen is not None and (
+            active_sha == norm_sha
+            or existing_override.get("config_sha256") == norm_sha
         ):
             active_gen.last_used = time.monotonic()
             if not self.is_always_resident(model_id) and active_gen.ttl_seconds is None:
@@ -405,7 +410,7 @@ class ProcessRegistry:
             return active_gen, False
 
         self._spec_overrides[model_id] = {
-            "config_sha256": str(config_sha256 or ""),
+            "config_sha256": norm_sha,
             "launch_spec": dict(launch_spec or {}),
             "sampling_defaults": dict(sampling_defaults or {}),
             "thinking_defaults": dict(thinking_defaults or {}),
@@ -476,22 +481,84 @@ class ProcessRegistry:
         payload = self.replay_payloads.get(str(request_id or ""))
         return dict(payload) if payload else None
 
-    async def enter_request(self, model_id: str) -> None:
-        if not self.per_model_concurrency:
-            return
-        slot = self._request_slots.setdefault(
-            model_id, asyncio.Semaphore(self.per_model_concurrency)
+    def _derive_parallel_limit(self, model_id: str, generation: Generation | None = None) -> int | None:
+        from thoth_gateway.dataplane.stream_guards import (
+            _extract_argv_flag,
+            _positive_int_or_none,
         )
+
+        if self.per_model_concurrency and int(self.per_model_concurrency) > 0:
+            return int(self.per_model_concurrency)
+        gen = generation if generation is not None else self.active(model_id)
+        argv: list[str] = []
+        engine_id = ""
+        if gen is not None:
+            argv = [str(tok) for tok in (getattr(gen, "launched_argv", None) or ())]
+            engine_id = str(getattr(gen, "engine_id", "") or "").lower()
+        if not argv:
+            ovr = self._spec_overrides.get(model_id) or {}
+            ls = ovr.get("launch_spec") if isinstance(ovr, dict) else {}
+            if isinstance(ls, dict):
+                engine_id = engine_id or str(ls.get("engine_id") or "").lower()
+                for key in ("argv", "cmd"):
+                    cand = ls.get(key)
+                    if isinstance(cand, (list, tuple)) and cand:
+                        argv = [str(tok) for tok in cand]
+                        break
+        if argv:
+            par = _positive_int_or_none(_extract_argv_flag(argv, "--parallel", "-np"))
+            if par is not None:
+                return par
+            if "llama" in engine_id or any("llama-server" in tok for tok in argv[:1]):
+                return 1
+        return None
+
+    def effective_per_model_concurrency(self, model_id: str) -> int | None:
+        """Return explicit or argv-derived per-model concurrency limit."""
+        if self.per_model_concurrency and int(self.per_model_concurrency) > 0:
+            return int(self.per_model_concurrency)
+        derived = self._derive_parallel_limit(model_id)
+        if derived is not None:
+            return derived
+        return self._request_slot_limits.get(model_id)
+
+    def _sync_request_slot_limit(self, model_id: str, generation: Generation) -> None:
+        if self.per_model_concurrency and int(self.per_model_concurrency) > 0:
+            return
+        derived = self._derive_parallel_limit(model_id, generation=generation)
+        if derived is None:
+            return
+        inflight = self._request_slot_inflight.get(model_id, 0)
+        if inflight == 0 and self._request_slot_limits.get(model_id) != derived:
+            self._request_slots[model_id] = asyncio.Semaphore(derived)
+            self._request_slot_limits[model_id] = derived
+
+    async def enter_request(self, model_id: str) -> None:
+        limit = self.effective_per_model_concurrency(model_id)
+        if not limit:
+            return
+        slot = self._request_slots.get(model_id)
+        if slot is None or (
+            self._request_slot_inflight.get(model_id, 0) == 0
+            and self._request_slot_limits.get(model_id) != limit
+        ):
+            slot = asyncio.Semaphore(limit)
+            self._request_slots[model_id] = slot
+            self._request_slot_limits[model_id] = limit
         try:
             await asyncio.wait_for(slot.acquire(), timeout=self.queue_timeout)
         except asyncio.TimeoutError as exc:
             raise RegistryError("model request queue timed out") from exc
+        self._request_slot_inflight[model_id] = self._request_slot_inflight.get(model_id, 0) + 1
 
     def leave_request(self, model_id: str) -> None:
-        if self.per_model_concurrency:
-            slot = self._request_slots.get(model_id)
-            if slot is not None:
-                slot.release()
+        inflight = self._request_slot_inflight.get(model_id, 0)
+        if inflight <= 0:
+            return
+        slot = self._request_slots.get(model_id)
+        if slot is not None:
+            self._request_slot_inflight[model_id] = inflight - 1
+            slot.release()
 
     def record_request(
         self,
@@ -779,6 +846,7 @@ class ProcessRegistry:
         generation.ready = True
         generation.last_used = time.monotonic()
         self._starting.pop(spec.model_id, None)
+        self._sync_request_slot_limit(spec.model_id, generation)
         self._emit("ready", generation)
         self._observe_admission(generation)
         return generation

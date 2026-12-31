@@ -167,7 +167,30 @@ class TurnHookPipeline:
     ) -> None:
         self.config = config
         self._http_client = http_client
+        self._owns_http_client = False
+        self._post_turn_tasks: set[asyncio.Task[Any]] = set()
         self._static_prefix = _resolve_static_instructions(config.static_instructions)
+
+    def _ensure_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient()
+            self._owns_http_client = True
+        return self._http_client
+
+    async def close(self, *, drain_timeout: float = 5.0) -> None:
+        """Drain pending post-turn tasks and close any owned HTTP client."""
+        if self._post_turn_tasks:
+            pending = list(self._post_turn_tasks)
+            _, still_pending = await asyncio.wait(pending, timeout=max(0.1, drain_timeout))
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.gather(*still_pending, return_exceptions=True)
+            self._post_turn_tasks.clear()
+        if self._owns_http_client and self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
+            self._owns_http_client = False
 
     @property
     def enabled(self) -> bool:
@@ -179,18 +202,12 @@ class TurnHookPipeline:
         if hook.type == "http":
             if not hook.url:
                 raise ValueError("HTTP hook requires 'url'")
-            if self._http_client is not None:
-                resp = await self._http_client.post(
-                    hook.url, json=payload, headers=hook.headers, timeout=timeout_s
-                )
-                resp.raise_for_status()
-                return resp.json()
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    hook.url, json=payload, headers=hook.headers, timeout=timeout_s
-                )
-                resp.raise_for_status()
-                return resp.json()
+            client = self._ensure_http_client()
+            resp = await client.post(
+                hook.url, json=payload, headers=hook.headers, timeout=timeout_s
+            )
+            resp.raise_for_status()
+            return resp.json()
 
         # subprocess
         if not hook.command:
@@ -220,6 +237,9 @@ class TurnHookPipeline:
         self, payload: dict[str, Any], prefix: str, suffixes: list[str]
     ) -> dict[str, Any]:
         """Inject static prefix at top of system message and dynamic suffixes at end."""
+        suffix_block = "\n\n".join(s for s in suffixes if s)
+        if not prefix and not suffix_block:
+            return payload
         out = copy.deepcopy(payload)
         messages = list(out.get("messages") or [])
 
@@ -232,7 +252,6 @@ class TurnHookPipeline:
                 messages.insert(0, {"role": "system", "content": prefix})
                 sys_idx = 0
 
-        suffix_block = "\n\n".join(s for s in suffixes if s)
         if suffix_block:
             if sys_idx is not None:
                 existing = str(messages[sys_idx].get("content") or "")
@@ -347,13 +366,15 @@ class TurnHookPipeline:
         has_session_meta: bool = True,
         is_truncated: bool = False,
     ) -> None:
-        """Schedule post-turn hooks asynchronously without blocking."""
+        """Schedule post-turn hooks asynchronously without blocking, retaining task refs."""
         if not self.config.post_turn_hooks:
             return
         for hook in self.config.post_turn_hooks:
             if hook.only_when_session_meta and not has_session_meta and not is_truncated:
                 continue
-            asyncio.create_task(self._safe_post_turn(hook, data))
+            task = asyncio.create_task(self._safe_post_turn(hook, data))
+            self._post_turn_tasks.add(task)
+            task.add_done_callback(self._post_turn_tasks.discard)
 
     async def _safe_post_turn(self, hook: HookConfig, data: dict[str, Any]) -> None:
         try:
@@ -379,9 +400,9 @@ class TurnHookPipeline:
             run_tool_calls = True
             run_post_turn = True
 
-        out = copy.deepcopy(response_data)
+        choices = response_data.get("choices") or []
+        out = response_data
         meta = _extract_model_meta(response=out, model_meta=model_meta)
-        choices = out.get("choices") or []
         if run_tool_calls and choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             tool_calls = msg.get("tool_calls")
@@ -389,6 +410,9 @@ class TurnHookPipeline:
                 decision, updated_calls, reason = await self._evaluate_tool_calls(
                     tool_calls, {"response": out, **meta}
                 )
+                out = copy.deepcopy(response_data)
+                choices = out.get("choices") or []
+                msg = choices[0].get("message") or {}
                 if decision == "deny":
                     msg.pop("tool_calls", None)
                     existing_content = str(msg.get("content") or "").strip()
@@ -440,6 +464,7 @@ class TurnHookPipeline:
 
         buffered_tool_calls: dict[int, dict[str, Any]] = {}
         last_meta: dict[str, Any] = {}
+        stream_truncated = False
         stream_model_meta = _extract_model_meta(model_meta=model_meta)
 
         async for raw_line in sse_lines:
@@ -459,7 +484,20 @@ class TurnHookPipeline:
                     self._fire_post_turn(
                         {"stream_completed": True, **merged_meta},
                         has_session_meta=has_session_meta,
+                        is_truncated=stream_truncated,
                     )
+                harness_events = LAST_HARNESS_EVENTS.get()
+                if harness_events:
+                    ev_line = (
+                        b"data: "
+                        + json.dumps(
+                            {"thoth_meta": {"harness_events": dict(harness_events)}},
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ).encode("utf-8")
+                        + b"\n\n"
+                    )
+                    yield ev_line
                 yield raw_line
                 continue
             try:
@@ -477,6 +515,9 @@ class TurnHookPipeline:
             choice = choices[0]
             delta = choice.get("delta") or {}
             finish_reason = choice.get("finish_reason")
+            if str(finish_reason or "").strip().lower() == "length":
+                stream_truncated = True
+                _record_harness_event("output_truncated", 1)
 
             if run_tool_calls and self.config.on_tool_calls and delta.get("tool_calls"):
                 for tc in delta["tool_calls"]:

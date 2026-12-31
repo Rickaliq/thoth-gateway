@@ -102,6 +102,8 @@ class Generation:
     hardware_id: str = ""
     canonical_role_id: str = ""
     device: str = ""
+    sampling_defaults: dict[str, Any] = field(default_factory=dict)
+    thinking_defaults: dict[str, Any] = field(default_factory=dict)
     _partial_log: dict[str, int] = field(default_factory=dict, repr=False)
     _terminated: bool = False
     _terminate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -159,6 +161,8 @@ async def resolve_launch_spec(
             spec.hardware_id = str(override_doc.get("hardware_id") or "")
         if override_doc.get("canonical_role_id") and not getattr(spec, "canonical_role_id", ""):
             spec.canonical_role_id = str(override_doc.get("canonical_role_id") or "")
+        spec.sampling_defaults = dict((override or {}).get("sampling_defaults") or override_doc.get("sampling_defaults") or {})
+        spec.thinking_defaults = dict((override or {}).get("thinking_defaults") or override_doc.get("thinking_defaults") or {})
         return spec, revision, None
     return await launch_factory(model_id)
 
@@ -229,6 +233,8 @@ def build_spawned_generation(
         hardware_id=str(getattr(spec, "hardware_id", "") or ""),
         canonical_role_id=str(getattr(spec, "canonical_role_id", "") or ""),
         device=str(resolved_device or ""),
+        sampling_defaults=dict(getattr(spec, "sampling_defaults", None) or {}),
+        thinking_defaults=dict(getattr(spec, "thinking_defaults", None) or {}),
     )
 
 

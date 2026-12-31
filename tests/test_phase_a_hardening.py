@@ -444,13 +444,22 @@ def test_server_calls_registry_release_not_manual_inflight(tmp_path: Path) -> No
     assert reg_d.gen.inflight == 0
 
     # 3. admin_ensure_spec
+    from thoth_gateway.dataplane.spec_validation import compute_spec_config_sha256
+
+    es_spec = {"model_id": "m1", "hardware_id": "rx6800_hip", "executable": "/bin/true", "argv": []}
+    es_sha = compute_spec_config_sha256(
+        model_id="m1",
+        hardware_id="rx6800_hip",
+        launch_spec=es_spec,
+    )
     assert (
         client_m.post(
             "/api/admin/ensure-spec",
             json={
                 "model_id": "m1",
                 "hardware_id": "rx6800_hip",
-                "launch_spec": {"executable": "/bin/true", "argv": []},
+                "config_sha256": es_sha,
+                "launch_spec": es_spec,
             },
         ).status_code
         == 200

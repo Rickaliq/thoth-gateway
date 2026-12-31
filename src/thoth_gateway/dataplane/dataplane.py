@@ -703,12 +703,32 @@ class StudioDataPlane:
         if not upstream_passthrough:
             upstream_path = _strip_version_prefix(upstream_path)
             apply_filters = True
+            has_filters = bool(resolved.filters)
             if self.layer_controller is not None:
                 try:
-                    eff, _ = self.layer_controller.resolve_for_headers(request_headers)
+                    eff, preset_label = self.layer_controller.resolve_for_headers(request_headers)
                     apply_filters = eff.request_filters
-                except ValueError:
-                    apply_filters = True
+                    from thoth_gateway.layers import LAST_LAYER_PROVENANCE
+
+                    hv, hsha = self.layer_controller.harness_identity(eff)
+                    LAST_LAYER_PROVENANCE.set(
+                        self.layer_controller.provenance_headers(
+                            eff,
+                            preset_label,
+                            harness_version=hv,
+                            harness_sha256=hsha,
+                            has_request_filters=has_filters,
+                        )
+                    )
+                except ValueError as exc:
+                    trace["error"] = "invalid_layer_header"
+                    await _json_response(
+                        send,
+                        400,
+                        {"error": str(exc), "code": "invalid_layer_header"},
+                        origin=origin,
+                    )
+                    return
             body = _prepare_body(body, resolved, requested, apply_filters=apply_filters)
         needs_count = False
         if (
@@ -838,6 +858,17 @@ class StudioDataPlane:
                 if self.accounting and request_id in self.accounting.live:
                     self.accounting.live[request_id]["queue_position"] = position
             if generation is not None:
+                if scope.get("studio.needs_slot_verify"):
+                    from thoth_gateway.dataplane.proxy_stream import verify_slot_released
+
+                    try:
+                        slot_released = await asyncio.shield(
+                            verify_slot_released(self.client, generation, timeout=2.0)
+                        )
+                        trace["slot_released"] = slot_released
+                    except Exception:
+                        trace["slot_released"] = False
+                    scope["studio.needs_slot_verify"] = False
                 self.registry.release(generation)
             if model_slot:
                 self.registry.leave_request(resolved.model_id)

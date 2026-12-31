@@ -114,6 +114,7 @@ def register_hook_interceptor(
             ev_token = None
             harness_events: dict[str, Any] = {}
 
+            is_hook_route = scope.get("method") == "POST" and path == "/v1/chat/completions"
             if layer_controller is not None:
                 try:
                     effective_settings, preset_label = layer_controller.resolve_for_headers(
@@ -130,17 +131,18 @@ def register_hook_interceptor(
                     harness_version=harness_version,
                     harness_sha256=harness_sha256,
                 )
-                if path.startswith("/v1/") or path.endswith("/runtime-config"):
+                if is_hook_route or path.endswith("/runtime-config"):
                     prov_headers = computed_prov
                 token = LAST_LAYER_PROVENANCE.set(computed_prov)
-            if path == "/v1/chat/completions" and scope.get("method") == "POST":
+            if is_hook_route:
                 ev_token = LAST_HARNESS_EVENTS.set(harness_events)
 
             async def _send_with_provenance(message: dict[str, Any]) -> None:
                 if prov_headers and message.get("type") == "http.response.start":
+                    active_prov = LAST_LAYER_PROVENANCE.get() or prov_headers
                     msg = dict(message)
                     msg["headers"] = _merge_provenance_headers(
-                        list(message.get("headers") or []), prov_headers
+                        list(message.get("headers") or []), active_prov
                     )
                     await send(msg)
                     return
@@ -206,7 +208,11 @@ def register_hook_interceptor(
                     await resp(scope, receive, send)
                     return
 
-                new_body = json.dumps(modified_payload).encode("utf-8")
+                new_body = (
+                    raw_body
+                    if modified_payload is payload
+                    else json.dumps(modified_payload).encode("utf-8")
+                )
                 is_stream = bool(modified_payload.get("stream"))
                 if is_stream:
                     stream_hooks_active = (
@@ -267,7 +273,7 @@ def register_hook_interceptor(
                     for k, v in resp_headers
                     if k.lower() not in (b"content-length", b"transfer-encoding")
                 }
-                headers_dict.update(prov_headers)
+                headers_dict.update(LAST_LAYER_PROVENANCE.get() or prov_headers)
                 if harness_events:
                     headers_dict["x-thoth-harness-events"] = json.dumps(
                         harness_events, separators=(",", ":"), sort_keys=True
@@ -313,8 +319,19 @@ def register_hook_interceptor(
             downstream_task = asyncio.create_task(
                 self.asgi_app(scope, replay_receive, _queue_send)
             )
+            start_wait_task = asyncio.create_task(started_event.wait())
             try:
-                await started_event.wait()
+                await asyncio.wait(
+                    {start_wait_task, downstream_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not start_wait_task.done():
+                    start_wait_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await start_wait_task
+                if not started_event.is_set():
+                    await downstream_task
+                    return
                 content_type = ""
                 for k, v in resp_headers:
                     if k.lower() == b"content-type":
@@ -322,13 +339,19 @@ def register_hook_interceptor(
                         break
 
                 is_sse = resp_status < 400 and "text/event-stream" in content_type
+                active_prov = dict(LAST_LAYER_PROVENANCE.get() or prov_headers)
+                pre_events = LAST_HARNESS_EVENTS.get()
+                if pre_events:
+                    active_prov["x-thoth-harness-events"] = json.dumps(
+                        pre_events, separators=(",", ":"), sort_keys=True
+                    )
                 await send(
                     {
                         "type": "http.response.start",
                         "status": resp_status,
                         "headers": _merge_provenance_headers(
                             resp_headers,
-                            prov_headers,
+                            active_prov,
                             strip_content_length=is_sse,
                         ),
                     }

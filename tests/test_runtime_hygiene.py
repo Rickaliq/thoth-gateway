@@ -72,7 +72,7 @@ async def test_spawned_generation_sets_bounded_ttl_and_honors_resident(
         state_dir=tmp_path / "leases",
         always_resident_models={"pinned-model"},
     )
-    setattr(registry, "_wait_ready", _ready)
+    registry._wait_ready = _ready
     try:
         gen_normal = await registry.acquire("normal-model")
         assert gen_normal.ttl_seconds == 600.0
@@ -107,7 +107,7 @@ async def test_ensure_spec_always_gets_bounded_ttl_even_without_idle_ttl(
         idle_ttl=None,
         state_dir=tmp_path / "leases",
     )
-    setattr(registry, "_wait_ready", _ready)
+    registry._wait_ready = _ready
     try:
         spec_doc = {
             "model_id": "transient-model",
@@ -157,25 +157,33 @@ async def test_ensure_spec_transient_always_resident_reverts_on_delete() -> None
         idle_ttl=120.0,
         always_resident_models={"manifest-pinned"},
     )
-    setattr(registry, "_wait_ready", _ready)
+    registry._wait_ready = _ready
     app = create_gateway_app(registry=registry)
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            from thoth_gateway.dataplane.spec_validation import compute_spec_config_sha256
+
+            ls_doc = {
+                "model_id": "temp-pinned",
+                "engine_id": "custom",
+                "hardware_id": "rx6800_hip",
+                "executable": sys.executable,
+                "argv": ["-c", "import time; time.sleep(30)"],
+            }
+            ls_sha = compute_spec_config_sha256(
+                model_id="temp-pinned",
+                hardware_id="rx6800_hip",
+                launch_spec=ls_doc,
+            )
             r = await client.post(
                 "/api/admin/ensure-spec",
                 json={
                     "model_id": "temp-pinned",
                     "hardware_id": "rx6800_hip",
-                    "config_sha256": "sha-p",
+                    "config_sha256": ls_sha,
                     "always_resident": True,
-                    "launch_spec": {
-                        "model_id": "temp-pinned",
-                        "engine_id": "custom",
-                        "hardware_id": "rx6800_hip",
-                        "executable": sys.executable,
-                        "argv": ["-c", "import time; time.sleep(30)"],
-                    },
+                    "launch_spec": ls_doc,
                 },
             )
             assert r.status_code == 200

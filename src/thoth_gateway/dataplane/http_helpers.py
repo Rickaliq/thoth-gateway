@@ -58,6 +58,8 @@ class ResolvedModel:
     routing_revision: str | None = None
     engine_id: str | None = None
     request_name: str | None = None
+    sampling_defaults: dict[str, Any] | None = None
+    thinking_defaults: dict[str, Any] | None = None
 
 
 def _quota_headers(record):
@@ -149,8 +151,9 @@ def _prepare_body(
     requested: str,
     *,
     apply_filters: bool = True,
+    apply_defaults: bool | None = None,
 ) -> bytes:
-    """Apply Studio proxy filter semantics and useModelName to a JSON body."""
+    """Apply Studio proxy filter semantics, model defaults, and useModelName to a JSON body."""
     if not body:
         return body
     payload = _json_body(body)
@@ -159,6 +162,15 @@ def _prepare_body(
     if apply_filters and resolved.filters:
         payload = apply_request_filters(
             payload, resolved.filters, resolved.request_name or requested
+        )
+    should_apply_defaults = apply_filters if apply_defaults is None else apply_defaults
+    if should_apply_defaults and (resolved.sampling_defaults or resolved.thinking_defaults):
+        from thoth_gateway.dataplane.spec_validation import apply_model_defaults
+
+        payload = apply_model_defaults(
+            payload,
+            sampling_defaults=resolved.sampling_defaults,
+            thinking_defaults=resolved.thinking_defaults,
         )
     if resolved.use_model_name and payload.get("model") != resolved.use_model_name:
         payload["model"] = resolved.use_model_name
@@ -395,9 +407,27 @@ async def _json_response(
     await send({"type": "http.response.body", "body": body})
 
 
-async def _late_error(send: Callable, status: int, detail: str, started: bool = True) -> None:
+async def _late_error(
+    send: Callable,
+    status: int,
+    detail: str,
+    started: bool = True,
+    *,
+    thoth_meta: dict[str, Any] | None = None,
+    is_sse: bool = False,
+) -> None:
     # Never attempt a second response-start after streaming headers were sent.
     if started:
+        if is_sse and thoth_meta is not None:
+            meta_event = (
+                b"data: "
+                + json.dumps({"thoth_meta": thoth_meta}, separators=(",", ":")).encode("utf-8")
+                + b"\n\n"
+            )
+            await send({"type": "http.response.body", "body": meta_event, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
     else:
-        await _json_response(send, status, {"error": detail})
+        payload: dict[str, Any] = {"error": detail}
+        if thoth_meta is not None:
+            payload["thoth_meta"] = thoth_meta
+        await _json_response(send, status, payload)

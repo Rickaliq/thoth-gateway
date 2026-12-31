@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextvars import ContextVar
 import hashlib
 import json
-from pathlib import Path
 import shlex
+from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
@@ -116,6 +116,9 @@ def _resolve_layer_token(token: str) -> str:
     raise ValueError(f"Unknown layer name: {token!r}")
 
 
+_HOOK_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def _resolve_hook_file_sha256(command: str | list[str] | None) -> str | None:
     if not command:
         return None
@@ -123,8 +126,18 @@ def _resolve_hook_file_sha256(command: str | list[str] | None) -> str | None:
     for tok in parts:
         p = Path(tok)
         try:
-            if p.is_file():
-                return hashlib.sha256(p.read_bytes()).hexdigest()
+            st = p.stat()
+            if not p.is_file():
+                continue
+            cache_key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+            cached = _HOOK_SHA_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            if len(_HOOK_SHA_CACHE) > 256:
+                _HOOK_SHA_CACHE.clear()
+            _HOOK_SHA_CACHE[cache_key] = digest
+            return digest
         except OSError:
             continue
     return None
@@ -232,13 +245,17 @@ class LayerController:
         )
 
     @staticmethod
-    def active_layer_names(settings: LayerSettings) -> list[str]:
+    def active_layer_names(
+        settings: LayerSettings,
+        *,
+        has_request_filters: bool = True,
+    ) -> list[str]:
         active: list[str] = []
         if settings.hooks_enabled:
             for stage in HOOK_STAGE_NAMES:
                 if getattr(settings, stage):
                     active.append(stage)
-        if settings.request_filters:
+        if settings.request_filters and has_request_filters:
             active.append("request_filters")
         return active
 
@@ -250,8 +267,9 @@ class LayerController:
         *,
         harness_version: str | None = None,
         harness_sha256: str | None = None,
+        has_request_filters: bool = True,
     ) -> dict[str, str]:
-        active = cls.active_layer_names(settings)
+        active = cls.active_layer_names(settings, has_request_filters=has_request_filters)
         if not harness_version or not harness_sha256:
             harness_version, harness_sha256 = compute_harness_fingerprint(settings)
         return {

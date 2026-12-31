@@ -548,10 +548,29 @@ async def handle_runtime_config(
     slots_data: Any | None = None
     slots_error: str | None = None
     if ready and generation is not None:
-        raw_props, props_error = await dp._query_engine_json("GET", "/props", canonical_id, require_dict=True, timeout=3.0)
-        if raw_props is not None:
-            props_data = {**raw_props, "source": "live"}
-        slots_data, slots_error = await dp._query_engine_json("GET", "/slots", canonical_id, require_dict=False, timeout=3.0)
+        import time as _time
+
+        cache = getattr(dp, "_runtime_probe_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            dp._runtime_probe_cache = cache
+        cache_key = (canonical_id, getattr(getattr(generation, "process", None), "pid", None))
+        cache_ttl = float(getattr(dp, "runtime_probe_cache_ttl", 2.0) or 0.0)
+        cached = cache.get(cache_key)
+        now = _time.monotonic()
+        if cached is not None and cache_ttl > 0 and (now - cached[0]) < cache_ttl:
+            props_data, props_error, slots_data, slots_error = cached[1]
+        else:
+            (raw_props, props_error), (slots_data, slots_error) = await asyncio.gather(
+                dp._query_engine_json("GET", "/props", canonical_id, require_dict=True, timeout=3.0),
+                dp._query_engine_json("GET", "/slots", canonical_id, require_dict=False, timeout=3.0),
+            )
+            if raw_props is not None:
+                props_data = {**raw_props, "source": "live"}
+            if cache_ttl > 0:
+                if len(cache) > 64:
+                    cache.clear()
+                cache[cache_key] = (now, (props_data, props_error, slots_data, slots_error))
     else:
         props_error = f"engine_not_ready:{state}"
         slots_error = f"engine_not_ready:{state}"
@@ -560,8 +579,58 @@ async def handle_runtime_config(
     available_presets = list(lc.available_presets) if lc is not None else None
     harness_version: str | None = None
     harness_config_sha256: str | None = None
-    if lc is not None and hasattr(lc, "harness_identity"):
-        harness_version, harness_config_sha256 = lc.harness_identity()
+    layer_preset: str | None = None
+    layers_active: list[str] | None = None
+    has_model_filters = bool((resolved is not None and getattr(resolved, "filters", None)) or row_dict.get("filters"))
+    prov_extra_headers: list[tuple[bytes, bytes]] = []
+    if lc is not None:
+        try:
+            eff_settings, layer_preset = lc.resolve_for_headers(scope.get("headers"))
+        except ValueError as exc:
+            await _json_response(
+                send,
+                400,
+                {"ok": False, "error": str(exc), "code": "invalid_layer_header"},
+                origin=origin,
+            )
+            return True
+        if hasattr(lc, "harness_identity"):
+            harness_version, harness_config_sha256 = lc.harness_identity(eff_settings)
+        layers_active = lc.active_layer_names(eff_settings, has_request_filters=has_model_filters)
+        prov_map = lc.provenance_headers(
+            eff_settings,
+            layer_preset,
+            harness_version=harness_version,
+            harness_sha256=harness_config_sha256,
+            has_request_filters=has_model_filters,
+        )
+        from thoth_gateway.layers import LAST_LAYER_PROVENANCE
+
+        LAST_LAYER_PROVENANCE.set(prov_map)
+        prov_extra_headers = [
+            (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in prov_map.items()
+        ]
+
+    sampling_defaults = dict(
+        (getattr(generation, "sampling_defaults", None) if generation is not None else None)
+        or (spec_override or {}).get("sampling_defaults")
+        or override_ls.get("sampling_defaults")
+        or row_dict.get("sampling_defaults")
+        or {}
+    )
+    thinking_defaults = dict(
+        (getattr(generation, "thinking_defaults", None) if generation is not None else None)
+        or (spec_override or {}).get("thinking_defaults")
+        or override_ls.get("thinking_defaults")
+        or row_dict.get("thinking_defaults")
+        or {}
+    )
+    eff_conc_fn = getattr(dp.registry, "effective_per_model_concurrency", None)
+    per_model_concurrency = (
+        eff_conc_fn(canonical_id)
+        if callable(eff_conc_fn)
+        else getattr(dp.registry, "per_model_concurrency", None)
+    )
 
     declared_fit = extract_declared_fit(
         override_ls,
@@ -626,14 +695,24 @@ async def handle_runtime_config(
             ),
             **({"declared_fit": declared_fit} if declared_fit is not None else {}),
             **({"available_presets": available_presets} if available_presets is not None else {}),
+            **({"layer_preset": layer_preset} if layer_preset is not None else {}),
+            **({"layers_active": layers_active} if layers_active is not None else {}),
             **({"harness_version": harness_version} if harness_version is not None else {}),
             **({"harness_config_sha256": harness_config_sha256} if harness_config_sha256 is not None else {}),
+            "max_turn_wall_seconds": getattr(dp, "max_turn_wall_seconds", None),
+            "stream_idle_timeout_seconds": getattr(dp, "stream_idle_timeout", None),
+            "default_output_tokens": getattr(dp, "default_output_tokens", None),
+            "per_model_concurrency": per_model_concurrency,
+            "loop_flag_enabled": getattr(dp, "loop_flag_enabled", None),
+            "sampling_defaults": sampling_defaults,
+            "thinking_defaults": thinking_defaults,
             "props": props_data,
             "props_error": props_error,
             "slots": slots_data,
             "slots_error": slots_error,
         },
         origin=origin,
+        extra_headers=prov_extra_headers or None,
     )
     return True
 
@@ -645,12 +724,27 @@ def resolve_override_or_active(dp: Any, model_id: str) -> ResolvedModel | None:
         if hasattr(dp.registry, "get_spec_override")
         else None
     )
-    if isinstance(spec_override, dict) or dp.registry.active(model_id) is not None:
+    active_gen = dp.registry.active(model_id)
+    if isinstance(spec_override, dict) or active_gen is not None:
         ls = (spec_override or {}).get("launch_spec") or {}
+        sampling_defaults = dict(
+            (spec_override or {}).get("sampling_defaults")
+            or ls.get("sampling_defaults")
+            or (getattr(active_gen, "sampling_defaults", None) if active_gen is not None else None)
+            or {}
+        )
+        thinking_defaults = dict(
+            (spec_override or {}).get("thinking_defaults")
+            or ls.get("thinking_defaults")
+            or (getattr(active_gen, "thinking_defaults", None) if active_gen is not None else None)
+            or {}
+        )
         return ResolvedModel(
             model_id=model_id,
             routing_revision=str((spec_override or {}).get("config_sha256") or "override"),
             engine_id=str(ls.get("engine_id") or "llama_cpp"),
+            sampling_defaults=sampling_defaults or None,
+            thinking_defaults=thinking_defaults or None,
         )
     return None
 

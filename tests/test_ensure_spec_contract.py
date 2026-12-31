@@ -38,16 +38,24 @@ def test_validate_spec_and_ensure_spec_reject_malformed_payloads() -> None:
     assert r_bad.status_code == 400
     assert r_bad.json()["code"] == "invalid_launch_spec"
 
+    from thoth_gateway.dataplane.spec_validation import compute_spec_config_sha256
+
+    launch_spec = {
+        "model_id": "m1",
+        "hardware_id": "amd_vulkan",
+        "executable": "/usr/bin/llama-server",
+        "argv": ["-m", "/models/m1.gguf"],
+    }
+    expected_sha = compute_spec_config_sha256(
+        model_id="m1",
+        hardware_id="amd_vulkan",
+        launch_spec=launch_spec,
+    )
     valid_payload = {
         "model_id": "m1",
         "hardware_id": "amd_vulkan",
-        "config_sha256": "abc123",
-        "launch_spec": {
-            "model_id": "m1",
-            "hardware_id": "amd_vulkan",
-            "executable": "/usr/bin/llama-server",
-            "argv": ["-m", "/models/m1.gguf"],
-        },
+        "config_sha256": expected_sha,
+        "launch_spec": launch_spec,
     }
     r_ok_val = client.post("/api/admin/validate-spec", json=valid_payload)
     assert r_ok_val.status_code == 200
@@ -55,7 +63,7 @@ def test_validate_spec_and_ensure_spec_reject_malformed_payloads() -> None:
 
     r_ok_ens = client.post("/api/admin/ensure-spec", json=valid_payload)
     assert r_ok_ens.status_code == 200
-    assert r_ok_ens.json()["config_sha256"] == "abc123"
+    assert r_ok_ens.json()["config_sha256"] == expected_sha
 
 
 def test_admin_layers_preset_toggle() -> None:

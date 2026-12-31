@@ -64,6 +64,8 @@ def create_gateway_app(
         try:
             yield
         finally:
+            if hook_pipeline is not None and hasattr(hook_pipeline, "close"):
+                await hook_pipeline.close()
             if proc_registry is not None and (
                 hasattr(proc_registry, "close")
                 or hasattr(proc_registry, "shutdown")
@@ -114,7 +116,7 @@ def create_gateway_app(
                     k.decode("latin-1"): v.decode("latin-1")
                     for k, v in (scope.get("headers") or [])
                 }
-                if not keys.verify_headers(req_headers):
+                if not keys.verify_headers(req_headers, is_admin=keys.require_keys):
                     resp = JSONResponse(
                         {"error": {"message": "Invalid or missing API key.", "type": "authentication_error"}},
                         status_code=401,
@@ -410,63 +412,40 @@ def create_gateway_app(
 
     @app.post("/api/admin/validate-spec")
     async def admin_validate_spec(request: Request) -> JSONResponse:
+        from thoth_gateway.dataplane.spec_validation import (
+            SpecValidationError,
+            validate_spec_payload,
+        )
+
         try:
             body = await request.json()
         except Exception as exc:
             logger.debug("Invalid JSON body on /api/admin/validate-spec: %s", exc)
             return JSONResponse({"ok": False, "error": "Invalid JSON body", "code": "invalid_json"}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"ok": False, "error": "JSON body must be an object", "code": "invalid_json"}, status_code=400)
-        launch_spec = body.get("launch_spec")
-        if not isinstance(launch_spec, dict) or not launch_spec:
-            return JSONResponse(
-                {"ok": False, "error": "launch_spec object is required.", "code": "missing_launch_spec"},
-                status_code=400,
-            )
-        model_id = str(
-            body.get("studio_model_id")
-            or body.get("model_id")
-            or launch_spec.get("model_id")
-            or ""
-        ).strip()
-        if not model_id:
-            return JSONResponse(
-                {"ok": False, "error": "model_id is required.", "code": "missing_model_id"},
-                status_code=400,
-            )
-        if not str(launch_spec.get("executable") or "").strip() or not isinstance(launch_spec.get("argv"), list):
-            return JSONResponse(
-                {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
-                status_code=400,
-            )
-        hw_id = str(body.get("hardware_id") or launch_spec.get("hardware_id") or "").strip()
-        if not hw_id or hw_id.lower() == "auto":
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "Explicit hardware_id is required in launch_spec or request body.",
-                    "code": "missing_hardware_id",
-                },
-                status_code=422,
-            )
-        warnings: list[str] = []
-        if not (body.get("sampling_defaults") or launch_spec.get("sampling_defaults")):
-            warnings.append("No sampling_defaults provided; engine/request defaults will apply.")
-        if not (body.get("thinking_defaults") or launch_spec.get("thinking_defaults")):
-            warnings.append("No thinking_defaults provided; model default thinking behavior will apply.")
+        try:
+            validated = validate_spec_payload(body, require_config_sha256=False)
+        except SpecValidationError as exc:
+            return JSONResponse(exc.to_payload(), status_code=exc.status_code)
         return JSONResponse(
             {
                 "ok": True,
-                "model_id": model_id,
-                "hardware_id": hw_id,
-                "config_sha256": str(body.get("config_sha256") or "").strip(),
-                "warnings": warnings,
+                "model_id": validated.model_id,
+                "hardware_id": validated.hardware_id,
+                "config_sha256": validated.config_sha256,
+                "sampling_defaults": validated.sampling_defaults,
+                "thinking_defaults": validated.thinking_defaults,
+                "warnings": validated.warnings,
             },
             status_code=200,
         )
 
     @app.post("/api/admin/ensure-spec")
     async def admin_ensure_spec(request: Request) -> JSONResponse:
+        from thoth_gateway.dataplane.spec_validation import (
+            SpecValidationError,
+            validate_spec_payload,
+        )
+
         if proc_registry is None:
             return JSONResponse(
                 {"ok": False, "error": "ProcessRegistry is not configured.", "code": "registry_disabled"},
@@ -477,90 +456,57 @@ def create_gateway_app(
         except Exception as exc:
             logger.debug("Invalid JSON body on /api/admin/ensure-spec: %s", exc)
             return JSONResponse({"ok": False, "error": "Invalid JSON body", "code": "invalid_json"}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"ok": False, "error": "JSON body must be an object", "code": "invalid_json"}, status_code=400)
-        launch_spec = body.get("launch_spec") if isinstance(body.get("launch_spec"), dict) else {}
-        model_id = str(
-            body.get("studio_model_id")
-            or body.get("model_id")
-            or launch_spec.get("model_id")
-            or ""
-        ).strip()
-        if not model_id:
-            return JSONResponse(
-                {"ok": False, "error": "model_id is required.", "code": "missing_model_id"},
-                status_code=400,
-            )
-        if not launch_spec or not str(launch_spec.get("executable") or "").strip() or not isinstance(launch_spec.get("argv"), list):
-            return JSONResponse(
-                {"ok": False, "error": "launch_spec must include executable and argv list.", "code": "invalid_launch_spec"},
-                status_code=400,
-            )
-        hw_id = str(body.get("hardware_id") or launch_spec.get("hardware_id") or "").strip()
-        if not hw_id or hw_id.lower() == "auto":
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": "Explicit hardware_id is required in launch_spec or request body.",
-                    "code": "missing_hardware_id",
-                },
-                status_code=422,
-            )
-        config_sha256 = str(body.get("config_sha256") or "").strip()
-        sampling_defaults = body.get("sampling_defaults") or launch_spec.get("sampling_defaults") or {}
-        thinking_defaults = body.get("thinking_defaults") or launch_spec.get("thinking_defaults") or {}
-        warnings: list[str] = []
-        if not sampling_defaults:
-            warnings.append("No sampling_defaults provided; engine/request defaults will apply.")
-        if not thinking_defaults:
-            warnings.append("No thinking_defaults provided; model default thinking behavior will apply.")
+        try:
+            validated = validate_spec_payload(body, require_config_sha256=True)
+        except SpecValidationError as exc:
+            return JSONResponse(exc.to_payload(), status_code=exc.status_code)
         try:
             gen, reloaded = await proc_registry.ensure_spec(
-                model_id,
-                launch_spec=launch_spec,
-                config_sha256=config_sha256,
-                sampling_defaults=sampling_defaults if isinstance(sampling_defaults, dict) else {},
-                thinking_defaults=thinking_defaults if isinstance(thinking_defaults, dict) else {},
+                validated.model_id,
+                launch_spec=validated.launch_spec,
+                config_sha256=validated.config_sha256,
+                sampling_defaults=validated.sampling_defaults,
+                thinking_defaults=validated.thinking_defaults,
             )
         except Exception as exc:
             from thoth_gateway.dataplane.registry import RegistryError
 
             if isinstance(exc, RegistryError):
-                status, body, _code = RegistryError.response(exc)
-                if "ok" not in body:
-                    body = {"ok": False, **body}
-                return JSONResponse(body, status_code=status)
-            logger.exception("ensure_spec failed for model=%s", model_id)
+                status, err_body, _code = RegistryError.response(exc)
+                if "ok" not in err_body:
+                    err_body = {"ok": False, **err_body}
+                return JSONResponse(err_body, status_code=status)
+            logger.exception("ensure_spec failed for model=%s", validated.model_id)
             return JSONResponse(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "ensure_spec_failed"},
                 status_code=500,
             )
         try:
-            if bool(body.get("always_resident") or launch_spec.get("always_resident")) and hasattr(
-                proc_registry, "set_always_resident"
-            ):
+            if validated.always_resident and hasattr(proc_registry, "set_always_resident"):
                 was_resident = (
-                    proc_registry.is_always_resident(model_id)
+                    proc_registry.is_always_resident(validated.model_id)
                     if hasattr(proc_registry, "is_always_resident")
                     else False
                 )
-                proc_registry.set_always_resident(model_id, True)
+                proc_registry.set_always_resident(validated.model_id, True)
                 if not was_resident:
                     spec_overrides = getattr(proc_registry, "_spec_overrides", None)
                     if isinstance(spec_overrides, dict) and isinstance(
-                        spec_overrides.get(model_id), dict
+                        spec_overrides.get(validated.model_id), dict
                     ):
-                        spec_overrides[model_id]["granted_always_resident"] = True
+                        spec_overrides[validated.model_id]["granted_always_resident"] = True
         finally:
             proc_registry.release(gen)
         return JSONResponse(
             {
                 "ok": True,
-                "model_id": model_id,
-                "hardware_id": hw_id,
-                "config_sha256": config_sha256,
+                "model_id": validated.model_id,
+                "hardware_id": validated.hardware_id,
+                "config_sha256": validated.config_sha256,
+                "sampling_defaults": validated.sampling_defaults,
+                "thinking_defaults": validated.thinking_defaults,
                 "reloaded": reloaded,
-                "warnings": warnings,
+                "warnings": validated.warnings,
             },
             status_code=200,
         )

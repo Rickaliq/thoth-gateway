@@ -14,6 +14,25 @@ from typing import Any
 import yaml
 
 from thoth_gateway.dataplane.registry import LaunchFactory, LaunchSpec
+from thoth_gateway.dataplane.runtime_defaults import RUNTIME_DEFAULTS
+from thoth_gateway.dataplane.spec_validation import (
+    validate_sampling_defaults,
+    validate_thinking_defaults,
+)
+
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        *RUNTIME_DEFAULTS.keys(),
+        "version",
+        "hooks",
+        "vram_admission",
+        "vram_safety_margin_mib",
+        "workstation_envelope",
+        "accounting_db",
+        "vram_estimates",
+        "models",
+    }
+)
 
 
 def _pick_free_port(host: str = "127.0.0.1") -> int:
@@ -44,6 +63,8 @@ class ModelEntry:
     canonical_role_id: str = ""
     config_sha256: str = ""
     vram_estimate_mib: int | None = None
+    sampling_defaults: dict[str, Any] = field(default_factory=dict)
+    thinking_defaults: dict[str, Any] = field(default_factory=dict)
 
 
 def _parse_cmd(raw_cmd: Any) -> list[str]:
@@ -61,9 +82,46 @@ def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEnt
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
     raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Manifest must be a YAML mapping: {manifest_path}")
+    unknown_keys = sorted(str(k) for k in raw if str(k) not in _ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown top-level key(s) in {manifest_path}: {', '.join(unknown_keys)}"
+        )
     settings: dict[str, Any] = {}
     if raw.get("idle_ttl_seconds") is not None:
-        settings["idle_ttl_seconds"] = float(raw["idle_ttl_seconds"])
+        ttl_val = float(raw["idle_ttl_seconds"])
+        if ttl_val <= 0:
+            raise ValueError(f"idle_ttl_seconds must be > 0, got {raw['idle_ttl_seconds']!r}")
+        settings["idle_ttl_seconds"] = ttl_val
+    for key in RUNTIME_DEFAULTS:
+        if key == "idle_ttl_seconds" or raw.get(key) is None:
+            continue
+        val = raw[key]
+        if key in ("loop_flag_enabled", "capture_request_payloads"):
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean, got {val!r}")
+            settings[key] = val
+        elif key in (
+            "max_body_bytes",
+            "max_loaded_models",
+            "global_concurrency",
+            "per_model_concurrency",
+            "max_queue_size",
+            "max_connections",
+            "max_keepalive_connections",
+            "history_retention_days",
+            "history_max_rows",
+            "default_output_tokens",
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{key} must be a positive integer, got {val!r}")
+            settings[key] = val
+        else:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0:
+                raise ValueError(f"{key} must be a positive number, got {val!r}")
+            settings[key] = float(val)
     if isinstance(raw.get("hooks"), dict):
         settings["hooks"] = raw["hooks"]
     if raw.get("vram_admission") is not None:
@@ -128,6 +186,8 @@ def load_gateway_config(path: str | Path) -> tuple[dict[str, Any], list[ModelEnt
                 canonical_role_id=str(item.get("canonical_role_id") or ""),
                 config_sha256=str(item.get("config_sha256") or ""),
                 vram_estimate_mib=int(vram_est) if vram_est is not None else None,
+                sampling_defaults=validate_sampling_defaults(item.get("sampling_defaults")),
+                thinking_defaults=validate_thinking_defaults(item.get("thinking_defaults")),
             )
         )
     return settings, entries
@@ -192,6 +252,8 @@ def build_launch_factory(entries: list[ModelEntry]) -> LaunchFactory:
         spec.hardware_id = entry.hardware_id  # type: ignore[attr-defined]
         spec.canonical_role_id = entry.canonical_role_id  # type: ignore[attr-defined]
         spec.config_sha256 = entry.config_sha256  # type: ignore[attr-defined]
+        spec.sampling_defaults = dict(entry.sampling_defaults)  # type: ignore[attr-defined]
+        spec.thinking_defaults = dict(entry.thinking_defaults)  # type: ignore[attr-defined]
         revision = entry.config_sha256 or "manifest"
         return spec, revision, None
 
@@ -249,6 +311,8 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
             engine_id=entry.engine_id or "custom",
             request_name=requested,
             routing_revision=entry.config_sha256 or None,
+            sampling_defaults=dict(entry.sampling_defaults) or None,
+            thinking_defaults=dict(entry.thinking_defaults) or None,
         )
 
     return _resolve
@@ -273,6 +337,8 @@ def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[
             "always_resident": e.always_resident,
             "aliases": list(e.aliases),
             "routing_aliases": list(e.aliases),
+            **({"sampling_defaults": dict(e.sampling_defaults)} if e.sampling_defaults else {}),
+            **({"thinking_defaults": dict(e.thinking_defaults)} if e.thinking_defaults else {}),
         }
         declared_fit = extract_declared_fit(e.cmd)
         if declared_fit is not None:

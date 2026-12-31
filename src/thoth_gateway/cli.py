@@ -89,6 +89,7 @@ async def _serve_async(
     idle_ttl: float | None = None,
     resolver_url: str | None = None,
     hooks_config_path: str | None = None,
+    runtime_overrides: dict | None = None,
 ) -> None:
     proc_registry = None
     dataplane = None
@@ -109,16 +110,46 @@ async def _serve_async(
 
         from thoth_gateway.dataplane.runtime_defaults import RUNTIME_DEFAULTS
 
+        effective_runtime = {**RUNTIME_DEFAULTS, **settings, **(runtime_overrides or {})}
         raw_ttl = idle_ttl if idle_ttl is not None else settings.get("idle_ttl_seconds")
         if raw_ttl is None:
             raw_ttl = RUNTIME_DEFAULTS["idle_ttl_seconds"]
-        ttl_val = float(raw_ttl) if float(raw_ttl) > 0 else float(RUNTIME_DEFAULTS["idle_ttl_seconds"])
+        ttl_val = float(raw_ttl)
+        if ttl_val <= 0:
+            raise SystemExit(f"idle_ttl_seconds must be > 0, got {raw_ttl!r}")
+        registry_kwargs = {
+            "readiness_timeout": float(effective_runtime["readiness_timeout_seconds"]),
+            "drain_timeout": float(effective_runtime["drain_timeout_seconds"]),
+            "idle_ttl": ttl_val,
+            "max_loaded_models": effective_runtime["max_loaded_models"],
+            "per_model_concurrency": effective_runtime["per_model_concurrency"],
+            "queue_timeout": float(effective_runtime["queue_timeout_seconds"]),
+        }
+        dataplane_kwargs = {
+            "global_concurrency": effective_runtime["global_concurrency"],
+            "queue_timeout": float(effective_runtime["queue_timeout_seconds"]),
+            "request_timeout": effective_runtime["request_timeout_seconds"],
+            "max_queue_size": int(effective_runtime["max_queue_size"]),
+            "stream_idle_timeout": float(effective_runtime["stream_idle_timeout_seconds"]),
+            "max_turn_wall_seconds": float(effective_runtime["max_turn_wall_seconds"]),
+            "loop_flag_enabled": bool(effective_runtime["loop_flag_enabled"]),
+            "pool_timeout": float(effective_runtime["pool_timeout_seconds"]),
+            "max_connections": int(effective_runtime["max_connections"]),
+            "max_keepalive_connections": int(effective_runtime["max_keepalive_connections"]),
+            "history_retention_days": int(effective_runtime["history_retention_days"]),
+            "history_max_rows": int(effective_runtime["history_max_rows"]),
+            "default_output_tokens": int(effective_runtime["default_output_tokens"]),
+            "capture_request_payloads": bool(effective_runtime["capture_request_payloads"]),
+        }
+        if effective_runtime.get("max_body_bytes") is not None:
+            dataplane_kwargs["max_body_bytes"] = int(effective_runtime["max_body_bytes"])
         import os
         from pathlib import Path
 
         state_dir = os.environ.get("THOTH_STATE_DIR") or str(
             (Path(config_path).resolve().parent if config_path else Path.cwd()) / "runtime" / "leases"
         )
+        registry_kwargs["state_dir"] = state_dir
 
         from thoth_gateway.dataplane.accounting import get_accounting
 
@@ -131,6 +162,7 @@ async def _serve_async(
         )
 
         always_resident = {e.id for e in entries if e.always_resident}
+        registry_kwargs["always_resident_models"] = always_resident
         if resolver_url:
             from thoth_gateway.runtime.dynamic_resolver import DynamicControlPlaneProvider
 
@@ -141,16 +173,15 @@ async def _serve_async(
             vram_admission = _build_vram_admission(settings, entries)
             proc_registry = ProcessRegistry(
                 dynamic_provider.build_launch_factory(),
-                idle_ttl=ttl_val,
                 admission=vram_admission,
-                state_dir=state_dir,
-                always_resident_models=always_resident,
+                **registry_kwargs,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
                 resolve_model=dynamic_provider.resolve_model,
                 catalog=dynamic_provider.build_catalog_provider(),
                 accounting=accounting_store,
+                **dataplane_kwargs,
             )
         else:
             from thoth_gateway.runtime.manifest_loader import ReloadableManifestProvider
@@ -163,16 +194,15 @@ async def _serve_async(
             )
             proc_registry = ProcessRegistry(
                 manifest_provider.build_launch_factory(),
-                idle_ttl=ttl_val,
                 admission=vram_admission,
-                state_dir=state_dir,
-                always_resident_models=always_resident,
+                **registry_kwargs,
             )
             dataplane = StudioDataPlane(
                 registry=proc_registry,
                 resolve_model=manifest_provider.resolve_model,
                 catalog=manifest_provider.build_catalog_provider(),
                 accounting=accounting_store,
+                **dataplane_kwargs,
             )
 
     hook_pipeline = None
@@ -449,6 +479,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to a hooks YAML file (env THOTH_HOOKS_CONFIG; overrides hooks: in thoth.yaml).",
     )
+    serve_p.add_argument("--stream-idle-timeout", type=float, default=None)
+    serve_p.add_argument("--max-turn-wall-seconds", type=float, default=None)
+    serve_p.add_argument("--per-model-concurrency", type=int, default=None)
+    serve_p.add_argument("--global-concurrency", type=int, default=None)
+    serve_p.add_argument("--max-loaded-models", type=int, default=None)
+    serve_p.add_argument("--default-output-tokens", type=int, default=None)
+    serve_p.add_argument("--queue-timeout", type=float, default=None)
+    serve_p.add_argument("--request-timeout", type=float, default=None)
+    serve_p.add_argument("--readiness-timeout", type=float, default=None)
+    serve_p.add_argument("--drain-timeout", type=float, default=None)
+    serve_p.add_argument("--max-queue-size", type=int, default=None)
+    serve_p.add_argument("--max-body-bytes", type=int, default=None)
+    serve_p.add_argument("--disable-loop-flag", action="store_true", default=False)
 
     val_p = sub.add_parser("validate", help="Validate a thoth.yaml manifest and optional hooks config.")
     val_p.add_argument("--config", required=True, help="Path to thoth.yaml manifest.")
@@ -489,6 +532,28 @@ def main(argv: list[str] | None = None) -> int:
         env_ttl = os.environ.get("THOTH_IDLE_TTL")
         idle_ttl = args.idle_ttl if args.idle_ttl is not None else (float(env_ttl) if env_ttl else None)
         hooks_config_path = args.hooks_config or os.environ.get("THOTH_HOOKS_CONFIG") or None
+        runtime_overrides: dict[str, object] = {}
+        for attr, key in (
+            ("stream_idle_timeout", "stream_idle_timeout_seconds"),
+            ("max_turn_wall_seconds", "max_turn_wall_seconds"),
+            ("per_model_concurrency", "per_model_concurrency"),
+            ("global_concurrency", "global_concurrency"),
+            ("max_loaded_models", "max_loaded_models"),
+            ("default_output_tokens", "default_output_tokens"),
+            ("queue_timeout", "queue_timeout_seconds"),
+            ("request_timeout", "request_timeout_seconds"),
+            ("readiness_timeout", "readiness_timeout_seconds"),
+            ("drain_timeout", "drain_timeout_seconds"),
+            ("max_queue_size", "max_queue_size"),
+            ("max_body_bytes", "max_body_bytes"),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                if val <= 0:
+                    raise SystemExit(f"--{attr.replace('_', '-')} must be > 0, got {val!r}")
+                runtime_overrides[key] = val
+        if args.disable_loop_flag:
+            runtime_overrides["loop_flag_enabled"] = False
         asyncio.run(
             _serve_async(
                 args.host,
@@ -498,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                 idle_ttl=idle_ttl,
                 resolver_url=resolver_url,
                 hooks_config_path=hooks_config_path,
+                runtime_overrides=runtime_overrides,
             )
         )
         return 0
