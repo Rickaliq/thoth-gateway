@@ -899,10 +899,13 @@ def _resolve_lora_path(
 def _resolve_draft_companion(
     model: Any, hf_id: str | None, hf_repo_arg: str | None
 ) -> tuple[str | None, str | None]:
-    """Return ``(draft_path, spec_type)`` for DSpark, DFlash or MTP companions.
+    """Return ``(draft_path, spec_type)`` for DFlash2, DSpark, DFlash or MTP companions.
 
-    DSpark takes precedence, then DFlash, then MTP (all share ``--model-draft``).
+    DFlash2 takes precedence, then DSpark, then DFlash, then MTP (all share ``--model-draft``).
     """
+    dflash2_path = _resolve_companion_path(model, hf_id, hf_repo_arg, "dflash2_filename")
+    if dflash2_path:
+        return dflash2_path, "draft-dflash2"
     dspark_path = _resolve_companion_path(model, hf_id, hf_repo_arg, "dspark_filename")
     if dspark_path:
         return dspark_path, "draft-dspark"
