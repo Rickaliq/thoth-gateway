@@ -358,3 +358,56 @@ async def test_runtime_config_and_hud_expose_ctx_per_slot():
     assert status_models == 200
     models = json.loads(body_models)
     assert models["data"][0]["ctx_per_slot"] == 16384
+
+
+@pytest.mark.asyncio
+async def test_stopped_model_runtime_config_uses_manifest_and_override_cmd():
+    from thoth_gateway.runtime.manifest_loader import ModelEntry, build_catalog_provider
+
+    entry = ModelEntry(
+        id="stopped-m1",
+        cmd=["llama-server", "--model", "x.gguf", "--ctx-size", "32768", "--parallel", "2"],
+    )
+    catalog_rows = build_catalog_provider([entry])()
+    assert catalog_rows[0]["ctx_size"] == 32768
+    assert catalog_rows[0]["parallel"] == 2
+    assert catalog_rows[0]["ctx_per_slot"] == 16384
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    dp, old_client = _make_dp(handler, argv=None, catalog_rows=catalog_rows)
+    # Force stopped state (no active generation).
+    dp.registry.generation = lambda _mid: None
+    dp.registry.active = lambda _mid: None
+    try:
+        status_cat, _h, body_cat = await _call_asgi(dp, "GET", "/api/models/stopped-m1/runtime-config")
+        rc_cat = json.loads(body_cat)
+        dp.registry.get_spec_override = lambda mid: (
+            {
+                "launch_spec": {"args": ["--ctx-size", "32768", "--parallel", "1"]},
+                "config_sha256": "abc123",
+            }
+            if mid == "stopped-m1"
+            else None
+        )
+        status_ovr, _h2, body_ovr = await _call_asgi(dp, "GET", "/api/models/stopped-m1/runtime-config")
+        rc_ovr = json.loads(body_ovr)
+    finally:
+        await old_client.aclose()
+        await dp.close()
+
+    assert status_cat == 200
+    assert rc_cat["state"] == "stopped"
+    assert rc_cat["ctx_size"] == 32768
+    assert rc_cat["parallel"] == 2
+    assert rc_cat["ctx_per_slot"] == 16384
+    assert rc_cat["ctx_per_slot_source"] == "catalog"
+
+    assert status_ovr == 200
+    assert rc_ovr["state"] == "stopped"
+    assert rc_ovr["ctx_size"] == 32768
+    assert rc_ovr["parallel"] == 1
+    assert rc_ovr["ctx_per_slot"] == 32768
+    assert rc_ovr["ctx_per_slot_source"] == "spec_override"
+

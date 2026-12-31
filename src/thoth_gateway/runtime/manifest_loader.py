@@ -257,6 +257,7 @@ def build_model_resolver(entries: list[ModelEntry]) -> Callable[[str], Any | Non
 def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[str, Any]]]:
     """Build a synchronous CatalogProvider for /v1/models."""
     from thoth_gateway.dataplane.compat_routes import extract_declared_fit
+    from thoth_gateway.dataplane.stream_guards import compute_context_slot_metrics
 
     models: list[dict[str, Any]] = []
     for e in entries:
@@ -276,6 +277,10 @@ def build_catalog_provider(entries: list[ModelEntry]) -> Callable[[], list[dict[
         declared_fit = extract_declared_fit(e.cmd)
         if declared_fit is not None:
             row["declared_fit"] = declared_fit
+        slot_info = compute_context_slot_metrics(argv=e.cmd)
+        for key in ("ctx_size", "parallel", "ctx_per_slot"):
+            if slot_info.get(key) is not None:
+                row[key] = slot_info[key]
         models.append(row)
 
     def _catalog() -> list[dict[str, Any]]:

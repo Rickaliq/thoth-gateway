@@ -572,12 +572,24 @@ async def handle_runtime_config(
 
     from thoth_gateway.dataplane.stream_guards import compute_context_slot_metrics
 
+    effective_argv = argv
+    used_override_argv = False
+    if not effective_argv and isinstance(override_ls, dict):
+        for key in ("cmd", "argv", "args", "extra_args"):
+            cand = override_ls.get(key)
+            if isinstance(cand, (list, tuple)) and cand:
+                effective_argv = [str(tok) for tok in cand]
+                used_override_argv = True
+                break
+
     slot_info = compute_context_slot_metrics(
-        argv=argv,
+        argv=effective_argv,
         props=props_data,
         slots=slots_data if isinstance(slots_data, list) else None,
         row=row_dict,
     )
+    if used_override_argv and slot_info.get("ctx_per_slot_source") == "argv":
+        slot_info["ctx_per_slot_source"] = "spec_override"
 
     await _json_response(
         send,
