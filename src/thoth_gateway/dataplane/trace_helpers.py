@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -347,9 +348,80 @@ def is_control_path(
     return control
 
 
+_TRACE_TAG_HEADERS = {
+    "x-trace-project": "project",
+    "x-trace-task": "task",
+    "x-trace-phase": "phase",
+    "x-trace-session": "session",
+    "x-trace-run-id": "run_id",
+    "x-trace-attempt": "attempt",
+    "x-trace-lane": "lane",
+    "x-trace-role": "role",
+}
+_TRACE_KEY_RE = re.compile(r"^[a-z0-9_.-]{1,48}$")
+_TRACE_MAX_KEYS = 12
+_TRACE_MAX_JSON_BYTES = 1024
+_TRACE_MAX_VALUE_LEN = 160
+
+
+def _sanitize_tag_value(value: Any) -> str | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not text or len(text) > _TRACE_MAX_VALUE_LEN:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in text):
+        return None
+    return text
+
+
+def extract_trace_tags(scope: dict[str, Any]) -> dict[str, str]:
+    """Parse bounded, printable-ASCII opaque correlation tags from X-Trace-* headers."""
+    raw_headers = scope.get("headers") or ()
+    tags: dict[str, str] = {}
+    json_raw = ""
+    for k_bytes, v_bytes in raw_headers:
+        try:
+            key = k_bytes.decode("latin-1").strip().lower()
+            val = v_bytes.decode("latin-1").strip()
+        except Exception:
+            continue
+        if key == "x-trace-tags":
+            json_raw = val
+            continue
+        mapped = _TRACE_TAG_HEADERS.get(key)
+        if mapped and len(tags) < _TRACE_MAX_KEYS:
+            clean = _sanitize_tag_value(val)
+            if clean is not None:
+                tags[mapped] = clean
+    if json_raw and len(json_raw.encode("utf-8")) <= _TRACE_MAX_JSON_BYTES:
+        try:
+            parsed = json.loads(json_raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for rk, rv in parsed.items():
+                if len(tags) >= _TRACE_MAX_KEYS:
+                    break
+                lk = str(rk).strip().lower()
+                if not _TRACE_KEY_RE.match(lk):
+                    continue
+                clean = _sanitize_tag_value(rv)
+                if clean is not None:
+                    tags[lk] = clean
+    if tags:
+        encoded = json.dumps(tags, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        if len(encoded) > _TRACE_MAX_JSON_BYTES:
+            return {}
+    return tags
+
+
 def new_request_trace(scope: dict[str, Any], path: str) -> dict[str, Any]:
     """Initialize a request observation trace dictionary."""
-    return {
+    trace: dict[str, Any] = {
         "id": uuid.uuid4().hex,
         "schema_version": SCHEMA_VERSION,
         "started_at": time.time(),
@@ -384,6 +456,10 @@ def new_request_trace(scope: dict[str, Any], path: str) -> dict[str, Any]:
         "requested_stream": None,
         "response_transport": "",
     }
+    tags = extract_trace_tags(scope)
+    if tags:
+        trace["tags"] = tags
+    return trace
 
 
 def finalize_request_trace(trace: dict[str, Any], started: float) -> bool:

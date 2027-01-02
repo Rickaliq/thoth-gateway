@@ -28,6 +28,57 @@ POLICY_LIMITS = (
     "max_concurrent_requests",
 )
 
+# High-frequency read-only UI polling routes: skip persisting HTTP 200 rows so
+# the accounting DB stays focused on inference traffic and errors.
+POLLING_SKIP_PATHS = frozenset(
+    {
+        "/api/runtime/hud",
+        "/api/models/configured-summary",
+    }
+)
+
+
+def _archive_evicted_requests(archive_dir: Path, rows: list[tuple[str, float, str | None, str | None, str | None, int | None, str, str | None]]) -> None:
+    """Append metadata-only evicted inference rows to daily UTC JSONL files."""
+    by_day: dict[str, list[str]] = {}
+    for req_id, started, key_id, model, state, status, payload, tags_json in rows:
+        # Preserve inference calls (/v1/*), dispatched usage, or errors; skip polling 200s.
+        try:
+            parsed = json.loads(payload) if payload else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        path = str(parsed.get("path") or "") if isinstance(parsed, dict) else ""
+        if (
+            str(parsed.get("method") or "").upper() == "GET"
+            and status == 200
+            and path in POLLING_SKIP_PATHS
+            and not parsed.get("dispatched")
+        ):
+            continue
+        day_str = datetime.fromtimestamp(float(started), timezone.utc).strftime("%Y-%m-%d")
+        rec = {
+            "id": req_id,
+            "started": started,
+            "key_id": key_id,
+            "model": model,
+            "state": state,
+            "status": status,
+            "payload": parsed if isinstance(parsed, dict) else {},
+        }
+        if tags_json:
+            try:
+                rec["tags"] = json.loads(tags_json)
+            except (TypeError, ValueError):
+                pass
+        by_day.setdefault(day_str, []).append(json.dumps(rec, ensure_ascii=False))
+    if not by_day:
+        return
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for day_str, lines in by_day.items():
+        target = archive_dir / f"requests-{day_str}.jsonl"
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
 
 class AdmissionError(Exception):
     def __init__(
@@ -77,8 +128,15 @@ def process_stamp(pid: int) -> str | None:
 
 
 class Accounting:
-    def __init__(self, path: str):
+    def __init__(self, path: str, archive_dir: str | Path | None = None):
         self.path = path
+        env_archive = os.environ.get("THOTH_ACCOUNTING_ARCHIVE_DIR")
+        if archive_dir is not None:
+            self.archive_dir: Path | None = Path(archive_dir) if str(archive_dir).strip() else None
+        elif env_archive is not None:
+            self.archive_dir = Path(env_archive) if env_archive.strip() else None
+        else:
+            self.archive_dir = Path(path).resolve().parent / "accounting-archive"
         self._owner = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
@@ -115,7 +173,7 @@ class Accounting:
                 );
                 CREATE TABLE IF NOT EXISTS requests (
                     id TEXT PRIMARY KEY, started REAL NOT NULL, key_id TEXT, model TEXT,
-                    state TEXT, status INTEGER, payload TEXT NOT NULL
+                    state TEXT, status INTEGER, payload TEXT NOT NULL, tags_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS request_time ON requests(started DESC);
                 CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY, pid INTEGER, stamp TEXT);
@@ -127,6 +185,9 @@ class Accounting:
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            req_columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+            if "tags_json" not in req_columns:
+                db.execute("ALTER TABLE requests ADD COLUMN tags_json TEXT")
             columns = {row[1] for row in db.execute("PRAGMA table_info(reservations)")}
             for name, definition in (
                 ("owner", "TEXT"),
@@ -187,7 +248,9 @@ class Accounting:
                         "output_tokens_reserved": output_tokens,
                     }
                     db.execute(
-                        "INSERT OR IGNORE INTO requests VALUES(?,?,?,?,?,?,?)",
+                        "INSERT OR IGNORE INTO requests"
+                        "(id,started,key_id,model,state,status,payload,tags_json)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
                         (
                             request_id,
                             started,
@@ -196,6 +259,7 @@ class Accounting:
                             "cancelled",
                             499,
                             json.dumps(trace, ensure_ascii=False),
+                            None,
                         ),
                     )
                 db.execute("UPDATE reservations SET active=0 WHERE owner IS ?", (owner,))
@@ -297,6 +361,18 @@ class Accounting:
     def finish(self, trace: dict):
         with self._lock:
             self.live.pop(trace["id"], None)
+            method = str(trace.get("method") or "").upper()
+            path = str(trace.get("path") or "")
+            status = trace.get("status")
+            is_polling_ok = (
+                method == "GET"
+                and status == 200
+                and path in POLLING_SKIP_PATHS
+                and trace.get("accounting_mode") != "batched_usage"
+                and not trace.get("dispatched")
+            )
+            if is_polling_ok:
+                return
             self._pending.append(dict(trace))
             if len(self._pending) > 1000:
                 del self._pending[0]
@@ -331,7 +407,9 @@ class Accounting:
         try:
             with self._db() as db:
                 db.executemany(
-                    "INSERT OR REPLACE INTO requests VALUES (?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO requests"
+                    "(id,started,key_id,model,state,status,payload,tags_json)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
                     [
                         (
                             r["id"],
@@ -341,13 +419,28 @@ class Accounting:
                             r["state"],
                             r.get("status"),
                             json.dumps(r, ensure_ascii=False),
+                            (
+                                json.dumps(r["tags"], ensure_ascii=False, sort_keys=True)
+                                if isinstance(r.get("tags"), dict) and r["tags"]
+                                else None
+                            ),
                         )
                         for r in batch
                     ],
                 )
+                cutoff = now - retention_days * 86400
+                if self.archive_dir is not None:
+                    evicting = db.execute(
+                        "SELECT id,started,key_id,model,state,status,payload,tags_json "
+                        "FROM requests WHERE started < ? "
+                        "OR id IN (SELECT id FROM requests ORDER BY started DESC LIMIT -1 OFFSET ?)",
+                        (cutoff, max_rows),
+                    ).fetchall()
+                    if evicting:
+                        _archive_evicted_requests(self.archive_dir, evicting)
                 c1 = db.execute(
                     "DELETE FROM requests WHERE started < ?",
-                    (now - retention_days * 86400,),
+                    (cutoff,),
                 )
                 c2 = db.execute(
                     "DELETE FROM requests WHERE id IN (SELECT id FROM requests ORDER BY started DESC LIMIT -1 OFFSET ?)",

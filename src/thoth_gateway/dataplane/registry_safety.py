@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from thoth_gateway.runtime.launch_env import resolve_amd_vk_icd
 from thoth_gateway.runtime.launch_spec import (
     EnvSpec,
     LaunchSpec,
@@ -143,7 +144,7 @@ def _env_gib_bytes(name: str, default_gib: float) -> int:
 
 
 _GPU_ICD_BY_TARGET: dict[str, str] = {
-    "amd": os.environ.get("THOTH_AMD_VK_ICD", "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"),
+    "amd": os.environ.get("THOTH_AMD_VK_ICD") or resolve_amd_vk_icd() or "/usr/share/vulkan/icd.d/radeon_icd.json",
     "nvidia": os.environ.get("THOTH_NVIDIA_VK_ICD", "/usr/share/vulkan/icd.d/nvidia_icd.json"),
 }
 _GPU_VRAM_LIMIT_BYTES: dict[str, int] = {

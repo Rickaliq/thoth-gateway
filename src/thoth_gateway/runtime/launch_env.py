@@ -19,6 +19,23 @@ _STUDIO_PREFIX = "LLAMA_STUDIO_"
 # current allocator-conf spelling.
 _SM70_SGLANG_ENGINES = frozenset({"sglang_v100", "sglang_sxm2"})
 _COMPOSITIONAL_KEYS = frozenset({"PATH", "LD_LIBRARY_PATH"})
+AMD_VK_ICD_CANDIDATES: tuple[str, ...] = (
+    "/usr/share/vulkan/icd.d/radeon_icd.json",
+    "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+)
+
+
+def resolve_amd_vk_icd() -> str | None:
+    """Return the installed AMD RADV Vulkan ICD manifest path, or None if absent."""
+    for candidate in AMD_VK_ICD_CANDIDATES:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def is_amd_vk_icd_path(path: str | None) -> bool:
+    """Return True if path matches a known AMD RADV Vulkan ICD manifest location."""
+    return str(path or "").strip() in AMD_VK_ICD_CANDIDATES
 _BASELINE_KEYS = (
     "HOME",
     "TMPDIR",
@@ -327,9 +344,11 @@ def _apply_gpu_contract(
             sel = ordered[0]
             if sel.startswith("GPU-") and os.path.isfile("/usr/share/vulkan/icd.d/nvidia_icd.json"):
                 user_set["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/nvidia_icd.json"
-            elif sel.startswith(("amd-", "card")) and os.path.isfile("/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"):
-                user_set["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"
-                user_set["CUDA_VISIBLE_DEVICES"] = ""
+            elif sel.startswith(("amd-", "card")):
+                amd_icd = resolve_amd_vk_icd()
+                if amd_icd:
+                    user_set["VK_ICD_FILENAMES"] = amd_icd
+                    user_set["CUDA_VISIBLE_DEVICES"] = ""
         _validate_parallelism(config, ordered)
         return
     if mode == "inherit":
@@ -349,7 +368,7 @@ def _apply_gpu_contract(
         if len(parts) == 1 and parts[0].startswith("GPU-") and "VK_ICD_FILENAMES" not in user_set and "VK_ICD_FILENAMES" not in user_unset:
             if os.path.isfile("/usr/share/vulkan/icd.d/nvidia_icd.json"):
                 user_set["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/nvidia_icd.json"
-    if user_set.get("VK_ICD_FILENAMES") == "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json" and "CUDA_VISIBLE_DEVICES" not in user_set and "CUDA_VISIBLE_DEVICES" not in user_unset:
+    if is_amd_vk_icd_path(user_set.get("VK_ICD_FILENAMES")) and "CUDA_VISIBLE_DEVICES" not in user_set and "CUDA_VISIBLE_DEVICES" not in user_unset:
         user_set["CUDA_VISIBLE_DEVICES"] = ""
 
 
